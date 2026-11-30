@@ -2,6 +2,32 @@
 
 All notable changes to this plugin are recorded here. Versions follow `version` in `.claude-plugin/plugin.json`.
 
+## 0.3.1 — 2026-11-30
+
+MASTER can close a finished worker's window itself. Found by a conflict between a project profile's standing
+rule, which let MASTER close finished workers, and Safety rule 6, which allowed only the restart close. A profile
+may only tighten the safety rules, so the rule moved into the plugin with every check kept.
+
+- master: Safety rule 6 now covers two kinds of close: (a) the old copy in a worker restart, as before, and (b)
+  a FINISHED worker, only when ALL hold: its FINAL report arrived at least 30 minutes ago; every PR it opened is
+  merged and verified live (or it opened none) and no post-merge step waits in its session; no open question or
+  ruling refers to it; and at close time its remote branch head matches its local one, its worktree is clean and
+  it is idle with the expected pid, cwd and name. MASTER confirms the first three itself before it calls the
+  script. Both closes work only on a session MASTER launched, go by the pid's tty, never use SIGKILL, and are
+  always reported to the owner; a refusal still becomes "safe to close". A profile may switch (b) off.
+- master: § Close-out closes finished workers that pass, no sooner than 30 minutes after FINAL, and says
+  "safe to close" for the rest. The close-out message also asks the worker to cancel its scheduled wakes.
+  Procedure in the new `skills/master/close-finished.md`.
+- launch-session: new `close-finished <pid> --expect-name --expect-cwd --worktree --expect-branch [--remote]
+  [--merged-pr N] [--min-idle-minutes]`. It reuses close's session checks (refactored into shared helpers,
+  behaviour unchanged) and adds a 30-minute idle floor (from the session record), a launch-ledger-only proof
+  (no command-line fallback), a check that no other live session shares the name, and the git checks: the
+  worktree is a checkout of the same repo, on the branch, clean, at the head `git ls-remote` reports. When the
+  branch was deleted on merge, `--merged-pr N` must show that PR MERGED from the branch at exactly the local
+  head. Refuses with exit 3 on any miss and touches nothing; prints `claude --resume <id>` after a close.
+- Tests: close-finished's happy paths and every refusal in `tests/launch-session.test.sh`. They use real git on
+  a local bare remote, a stub `gh` and the fake process table, so nothing real is closed.
+
 ## 0.3.0 — 2026-11-26
 
 Restarting a long-running worker, automated. Found when a MASTER restarted two long-running workers by hand:

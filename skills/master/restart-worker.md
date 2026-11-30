@@ -54,7 +54,7 @@ spacing) and prints `MATCH` or `MISMATCH` with the lines that differ. **On a mis
 what is missing or extra, and close nothing. The old copy has already cancelled its wakes, so a missing wake
 fires nowhere until it is fixed.
 
-## 4. Close the old copy (the only window MASTER ever closes)
+## 4. Close the old copy (Safety rule 6a)
 
 Close it only when both hold:
 - **(a)** the new copy is confirmed started: it is listed by `ListAgents` and its REPORT 1 arrived with wakes
@@ -92,4 +92,5 @@ anything but a shell is left open. Last, it confirms the new pid is still runnin
 - **Closed:** tell the owner one line: "restarted <name>: new pid <new>, <n> wakes re-armed; closed the old
   window (pid <old>, <tty>)".
 
-Never close a session MASTER did not launch, and never close anything outside a restart's step 4.
+Never close a session MASTER did not launch. Outside a restart's step 4, the only other close is a finished
+worker's, under Safety rule 6(b) (`close-finished.md`).
