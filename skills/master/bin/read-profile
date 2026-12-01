@@ -15,7 +15,9 @@
 #   A profile that is not committed there yet but exists in the working tree is read from the working tree,
 #   with a NOTE. A working-tree copy that differs from the one used, or a checkout behind <remote>/<branch>,
 #   gets a NOTE too. Nothing falls back silently.
-# The branch defaults to <remote>/HEAD, then the remote's HEAD (ls-remote), then main, then master.
+# The branch defaults to <remote>/HEAD, then the remote's HEAD (ls-remote), then <remote>/main or <remote>/master,
+# then a local main or master; with none of those, the working tree with a NOTE. The file is read once into a
+# snapshot, so the hash and the text printed always match.
 #
 # Output:
 #   PROFILE: <where it came from>
@@ -31,9 +33,9 @@ FILE=.claude/master.md
 repo="." branch="" remote=origin fetch=1 hash_only=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --repo) repo="${2:-}"; shift 2 ;;
-    --branch) branch="${2:-}"; shift 2 ;;
-    --remote) remote="${2:-}"; shift 2 ;;
+    --repo|--branch|--remote)
+      [[ $# -ge 2 ]] || { echo "read-profile: $1 needs a value" >&2; exit 2; }
+      case "$1" in --repo) repo="$2" ;; --branch) branch="$2" ;; --remote) remote="$2" ;; esac; shift 2 ;;
     --no-fetch) fetch=0; shift ;;
     --hash-only) hash_only=1; shift ;;
     *) echo "read-profile: unknown option $1" >&2; exit 2 ;;
@@ -45,13 +47,15 @@ done
 notes=""
 note() { notes="${notes}NOTE: $*
 "; }
-emit() { # emit <source label> <reader command...>: print the header, then the file unless --hash-only
-  local label="$1"; shift
-  local sum; sum="$("$@" | shasum -a 256 | cut -d' ' -f1)"
-  echo "PROFILE: $label"
-  echo "SHA256: $sum"
+# The file is read ONCE into a snapshot, and both the hash and the printed text come from it, so a fetch by
+# another session in between can't pair one version's hash with another version's text.
+snap="$(mktemp "${TMPDIR:-/tmp}/read-profile.XXXXXX")"
+trap 'rm -f "$snap"' EXIT
+emit() { # emit <source label>: print the header for the snapshot, then the snapshot unless --hash-only
+  echo "PROFILE: $1"
+  echo "SHA256: $(shasum -a 256 < "$snap" | cut -d' ' -f1)"
   printf '%s' "$notes"
-  if [[ $hash_only -eq 0 ]]; then echo "--- $FILE ---"; "$@"; fi
+  if [[ $hash_only -eq 0 ]]; then echo "--- $FILE ---"; cat "$snap"; fi
   exit 0
 }
 none() { echo "PROFILE: none"; printf '%s' "$notes"; echo "NOTE: no $FILE $*"; exit 1; }
@@ -60,7 +64,7 @@ g() { GIT_TERMINAL_PROMPT=0 git -C "$repo" "$@"; }
 top="$(g rev-parse --show-toplevel 2>/dev/null)" || top=""
 if [[ -z "$top" ]]; then
   [[ -f "$repo/$FILE" ]] || none "in $repo (not a git repo)"
-  emit "working tree (not a git repo)" cat "$repo/$FILE"
+  cp "$repo/$FILE" "$snap"; emit "working tree (not a git repo)"
 fi
 wt="$top/$FILE"
 
@@ -70,18 +74,17 @@ if [[ -z "$branch" ]]; then
   if [[ -z "$branch" && $has_remote -eq 1 && $fetch -eq 1 ]]; then
     branch="$(g ls-remote --symref "$remote" HEAD 2>/dev/null | awk '$1 == "ref:" { sub("refs/heads/", "", $2); print $2; exit }' || true)"
   fi
-  if [[ -z "$branch" ]]; then
-    for b in main master; do
-      if g rev-parse --verify --quiet "refs/remotes/$remote/$b" >/dev/null || g rev-parse --verify --quiet "refs/heads/$b" >/dev/null; then branch="$b"; break; fi
-    done
-  fi
-  [[ -n "$branch" ]] || { echo "read-profile: can't tell the default branch; pass --branch" >&2; exit 2; }
+  # The remote's branches first, so a leftover local main never wins over origin/master.
+  [[ -n "$branch" ]] || for b in main master; do g rev-parse --verify --quiet "refs/remotes/$remote/$b" >/dev/null && { branch="$b"; break; }; done
+  [[ -n "$branch" ]] || for b in main master; do g rev-parse --verify --quiet "refs/heads/$b" >/dev/null && { branch="$b"; break; }; done
+  [[ -n "$branch" ]] || note "can't tell the default branch (no $remote/HEAD, no main or master; pass --branch)"
+else
+  g check-ref-format --branch "$branch" >/dev/null 2>&1 || { echo "read-profile: bad --branch" >&2; exit 2; }
 fi
-g check-ref-format --branch "$branch" >/dev/null 2>&1 || { echo "read-profile: bad --branch" >&2; exit 2; }
 
 ref="" label=""
 rref="refs/remotes/$remote/$branch"
-if [[ $has_remote -eq 1 ]]; then
+if [[ -n "$branch" && $has_remote -eq 1 ]]; then
   if [[ $fetch -eq 1 ]]; then
     if g fetch --quiet --no-tags "$remote" "+refs/heads/$branch:$rref" >/dev/null 2>&1; then
       label="$remote/$branch (fetched now)"
@@ -98,28 +101,33 @@ if [[ $has_remote -eq 1 ]]; then
     note "there is no $remote/$branch ref; using the local $branch"
   fi
 fi
-if [[ -z "$ref" ]]; then
+if [[ -n "$branch" && -z "$ref" ]]; then
   if g rev-parse --verify --quiet "refs/heads/$branch" >/dev/null; then
     ref="refs/heads/$branch"
     if [[ $has_remote -eq 1 ]]; then label="local $branch (no $remote/$branch ref)"; else label="local $branch (no remote)"; fi
   fi
 fi
 
-if [[ -z "$ref" ]] || ! g cat-file -e "$ref:$FILE" 2>/dev/null; then
-  where="${label%% (*}"; where="${where:-$branch}"
+# Pin the ref to one commit and one blob now; everything below uses those, never the moving ref name.
+commit="" blob=""
+[[ -n "$ref" ]] && commit="$(g rev-parse --verify --quiet "$ref^{commit}" 2>/dev/null || true)"
+[[ -n "$commit" ]] && blob="$(g rev-parse --verify --quiet "$commit:$FILE" 2>/dev/null || true)"
+if [[ -z "$blob" ]]; then
+  where="${label%% (*}"; where="${where:-${branch:-the default branch}}"
   [[ -f "$wt" ]] || none "on ${where} or in the working tree"
   note "$FILE is not committed on ${where} yet; using the working tree's copy"
-  emit "working tree (not on ${where})" cat "$wt"
+  cp "$wt" "$snap"; emit "working tree (not on ${where})"
 fi
+g cat-file blob "$blob" > "$snap"
 
 short="${label%% (*}"
-behind="$(g rev-list --count "HEAD..$ref" 2>/dev/null || echo 0)"
+behind="$(g rev-list --count "HEAD..$commit" 2>/dev/null || echo 0)"
 gap=""; [[ "$behind" -gt 0 ]] && gap="your checkout is $behind commit(s) behind $short"
 if [[ ! -f "$wt" ]]; then
   note "the working tree has no $FILE${gap:+ ($gap)}; using $short's profile"
-elif ! g show "$ref:$FILE" | cmp -s - "$wt"; then
+elif ! cmp -s "$snap" "$wt"; then
   note "the working tree's $FILE differs from $short's${gap:+ ($gap)}; using $short's profile"
 elif [[ -n "$gap" ]]; then
   note "$gap (its profile is the same)"
 fi
-emit "$label" g show "$ref:$FILE"
+emit "$label"

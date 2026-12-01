@@ -119,9 +119,33 @@ G clone "$T/r3.git" "$T/h"
 contains "default branch trunk: found via origin/HEAD"               "PROFILE: origin/trunk (fetched now)" "$(rp --repo "$T/h")"
 contains "--branch overrides it"                                      "no origin/main ref" "$(rp --repo "$T/h" --branch main)"
 
+# --- origin/HEAD unset: origin's master beats a leftover local main (the hook's --no-fetch path) ----------------
+rm -rf "$T/r4.git" "$T/k" "$T/k2"
+GB=master G init --bare "$T/r4.git"; GB=master G clone "$T/r4.git" "$T/k2"
+put "$T/k2" "$NEW"; G -C "$T/k2" add -A; G -C "$T/k2" commit -m p; G -C "$T/k2" push origin HEAD:master
+G clone "$T/r4.git" "$T/k"; G -C "$T/k" remote set-head origin -d; G -C "$T/k" branch main
+G -C "$T/k" checkout main; put "$T/k" "$OLD"; G -C "$T/k" commit -am stale
+out=$(rp --repo "$T/k" --no-fetch)
+contains "no origin/HEAD: origin/master, not the stale local main"  "PROFILE: origin/master" "$out"
+contains "  ...with origin's text"                                   "SHA256: $(sum "$NEW")" "$out"
+
+# --- default branch unknown: falls back to the working tree, saying why --------------------------------------
+rm -rf "$T/m"; GB=trunk G init "$T/m"; G -C "$T/m" commit --allow-empty -m init; put "$T/m" "$OLD"
+out=$(rp --repo "$T/m"); rc=$?
+expect   "default branch unknown: exit 0"                             0 "$rc"
+contains "  ...says it can't tell the default branch"                "can't tell the default branch" "$out"
+contains "  ...and reads the working tree"                            "PROFILE: working tree" "$out"
+
+# --- the hash is always the hash of the text printed -----------------------------------------------------------
+setup; out=$(rp --repo "$T/b")
+expect   "SHA256 matches the printed file exactly" \
+  "$(printf '%s\n' "$out" | sed -n 's/^SHA256: //p')" \
+  "$(printf '%s\n' "$out" | sed '1,/^--- \.claude\/master\.md ---$/d' | shasum -a 256 | cut -d' ' -f1)"
+
 # --- bad usage ---------------------------------------------------------------------------------------------------------
 rp --repo "$T/nowhere" >/dev/null; expect "a missing --repo exits 2" 2 "$?"
 rp --repo "$T/b" --remote 'x;y' >/dev/null; expect "a bad --remote exits 2" 2 "$?"
+rp --repo >/dev/null; expect "an option with no value exits 2 (not 1, which means no profile)" 2 "$?"
 
 echo
 echo "$pass passed, $fail failed"
