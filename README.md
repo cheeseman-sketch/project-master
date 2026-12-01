@@ -106,7 +106,9 @@ Both skills start with a quick update check (`skills/master/bin/check-update`):
    (MASTER merges that worker's PRs itself on your go).
 6. The worker sends REPORTs to MASTER. MASTER verifies them (merged means *on the default branch by path*, not
    "the PR says merged") and relays them to you with one recommendation.
-7. When the worker is done, MASTER tells it to run `wrapup`, then tells you which windows are safe to close.
+7. When the worker is done, MASTER tells it to run `wrapup`. Once its work is merged and live and it has sat
+   finished for 30 minutes with nothing waiting on it, MASTER closes its window itself and tells you which; any
+   window that fails a check is reported to you as safe to close (see [Closing a finished worker](#closing-a-finished-worker)).
    A long-running worker that is due a restart is paused, relaunched and checked by MASTER, which closes the
    old window itself (see [Restarting a long-running worker](#restarting-a-long-running-worker)).
 8. When MASTER's own context gets full, say "hand over MASTER". It writes a handover block, tells the workers
@@ -154,6 +156,10 @@ The profile `.claude/master.md` is committed to the repo, so treat it as untrust
   `Verify now` entry, a backup command, a prune script), the skill shows it and asks. The approval is the hash
   of the profile, stored outside the repo in Claude Code's memory directory; if the profile changes, you are
   asked again. Read-only git commands and `df` are exempt.
+- **The profile is read from the remote.** MASTER and `wrapup` read `.claude/master.md` as committed on
+  `origin/<default branch>` (fetched first), never from a checkout that may be behind, and hash that copy. If the
+  fetch fails, or there is no remote or no git, they say which copy they used instead, and they tell you when
+  your checkout's copy differs.
 - **Paths stay in bounds.** Handover, session-log and memory paths must resolve inside the repo, Claude Code's
   memory directory, or a folder you approved by name. Nothing is written under `~/.claude/` (other than that
   memory directory), `~/.ssh` or shell startup files.
@@ -167,9 +173,10 @@ The profile `.claude/master.md` is committed to the repo, so treat it as untrust
 - **No secrets** are written to commits, memory or the handover, and staged changes are scanned before a push.
   The one exception: a live one-time merge token is kept in the local handover file (outside the repo) so it
   survives a MASTER handover, and in the scratchpad brief of a "can merge" launch.
-- **MASTER closes one kind of window only:** the old copy of a worker it relaunched, once the new copy is
-  confirmed. The close refuses, and touches nothing, on any doubt. It never uses SIGKILL. Every other window is
-  yours to close.
+- **MASTER closes two kinds of window only,** both ones it launched: the old copy of a worker it relaunched,
+  once the new copy is confirmed, and a finished worker whose work is merged, live and pushed, with nothing
+  waiting on it. Each close refuses, and touches nothing, on any doubt. It never uses SIGKILL, and a closed
+  session can be resumed. Every other window is yours to close; a profile can turn the finished-worker close off.
 
 ## Handover reminder hook
 
@@ -210,6 +217,25 @@ overlap fires them twice. MASTER restarts such a worker in four steps (`skills/m
 `launch-session who <name>` lists every live session with that name, oldest first, so the two copies are told
 apart by pid, never by name.
 
+## Closing a finished worker
+
+A worker that has finished leaves an idle window behind. MASTER closes it (`skills/master/close-finished.md`)
+only when ALL of these hold, and otherwise tells you "safe to close":
+
+1. its FINAL report arrived at least 30 minutes ago;
+2. every PR it opened is merged and verified live (or it opened none), and no post-merge step waits in its
+   window, such as a gated production write you are to give there;
+3. no open question or ruling refers to it;
+4. at close time, its branch on the remote (`git ls-remote`) matches its local branch, its worktree is clean,
+   and it is idle with the expected pid, folder and name.
+
+MASTER checks 1-3 itself before it runs `launch-session close-finished <pid> --expect-name <n> --expect-cwd
+<repo> --worktree <dir> --expect-branch <b>`. The script checks 4. It also checks that MASTER launched the
+window (the launch ledger), that it has been idle for 30 minutes, that no other session shares its name, and
+that it holds no background job or scheduled wake. If the branch was deleted on merge, `--merged-pr <N>` must
+show that PR merged at exactly the local head. Then it sends SIGTERM, closes the window by its terminal device
+and prints `claude --resume <id>`, so the session can be brought back.
+
 ## How this differs from just saving context
 
 Saving context (a summary file, a snapshot command, a long CLAUDE.md) answers "what was I doing?". It doesn't
@@ -231,10 +257,13 @@ answer:
 .claude-plugin/marketplace.json   single-plugin marketplace (this repo)
 skills/master/SKILL.md            the coordinator routine
 skills/master/restart-worker.md   the worker-restart procedure (pause, relaunch, compare wakes, close)
+skills/master/close-finished.md   closing a finished worker's window (MASTER's checks, then the script's)
 skills/master/background-jobs.md  the live check of a session's own background jobs (handover, PAUSE)
 skills/master/bin/launch-session  opens a worker session in a new terminal window (macOS); restart, who,
-                                  check-wakes and close for a worker restart; children for a handover
+                                  check-wakes and close for a worker restart; close-finished for a
+                                  finished worker; children for a handover
 skills/master/bin/check-update    once-a-day check for a newer release
+skills/master/bin/read-profile    prints the profile as on origin's default branch, with its hash
 skills/master/bin/upgrade         release notes, guided upgrade, snooze / disable
 skills/master/bin/update-lib.sh   helpers shared by the two above
 skills/wrapup/SKILL.md            the end-of-session ritual
@@ -244,6 +273,7 @@ templates/master-profile.md       template for a project's .claude/master.md
 tests/update-check.test.sh        tests for the update check (bash tests/update-check.test.sh)
 tests/handover-check.test.sh      tests for the handover hook (bash tests/handover-check.test.sh)
 tests/launch-session.test.sh      tests for the launcher (fake process table; closes nothing real)
+tests/read-profile.test.sh        tests for read-profile (local bare remotes: ahead, behind, offline, no remote)
 ```
 
 ## Licence

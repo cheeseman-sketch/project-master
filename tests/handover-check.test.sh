@@ -121,6 +121,17 @@ mkdir -p "$P/sub"; profile '- **Worker restart after compactions:** 0' '- **Work
 git -C "$P" init -q 2>/dev/null
 expect   "profile found from a subdirectory of the repo"      "" "$(run "$f" compact "$NINE_DAYS_NOW" "$P/sub")"
 
+# The limits come from origin's default branch (last-known ref, no fetch), not a stale working copy.
+GG() { git -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false "$@" >/dev/null 2>&1; }
+GG init --bare "$T/proj-remote.git"; GG -C "$P" checkout -b main; GG -C "$P" add .claude/master.md
+GG -C "$P" commit -m profile; GG -C "$P" remote add origin "$T/proj-remote.git"; GG -C "$P" push origin main
+GG -C "$P" fetch origin
+profile '- **Worker restart after compactions:** 1'
+expect   "profile on origin/main (both off) beats a different working copy" "" "$(run "$f" compact "$NINE_DAYS_NOW" "$P")"
+GG -C "$P" commit -am 'limit 1'; GG -C "$P" push origin main
+contains "  ...and once origin carries the new limit, it applies" 'restart after 1 compactions' "$(run "$f" compact "$SAME_DAY_NOW" "$P")"
+rm -rf "$P/.git"
+
 # --- silent ---------------------------------------------------------------------------------------------
 f=$(mk worker acme-share-feature line_first line_boundary line_boundary line_boundary)
 expect "non-MASTER title, 3 compactions: silent"              "" "$(run "$f")"

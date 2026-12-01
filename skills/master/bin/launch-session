@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# launch-session: open a new terminal window running a Claude Code worker session, and (for a worker
-# restart only) close the superseded copy of one.
+# launch-session: open a new terminal window running a Claude Code worker session, and close one of two kinds:
+# the superseded copy in a worker restart, or a finished worker.
 # Part of the project-master plugin; used by the master skill (SKILL.md § Child sessions, and
 # restart-worker.md). Supported terminals: Terminal, iTerm, Ghostty (macOS only). Runs on bash 3.2.
 #
@@ -32,6 +32,15 @@
 #       match, cwd is <dir> or below it, started by this launcher, no background shell, no scheduled cron
 #       or loop wake left, and <new pid> is a live, newer claude session of the same name. Then SIGTERM
 #       (never SIGKILL), waits for the exit, and closes the window by its tty. Exit 4: it did not exit.
+#   launch-session close-finished <pid> --expect-name <n> --expect-cwd <repo root> --worktree <dir>
+#                                 --expect-branch <b> [--remote origin] [--merged-pr <N>] [--min-idle-minutes 30]
+#       Closes a FINISHED worker (SKILL.md Safety rule 6b). MASTER first confirms what no script can see: its FINAL
+#       report is >= 30 min old, every PR it opened is merged and verified live, nothing waits on it. Refuses
+#       (exit 3, nothing touched) unless: the session checks above (minus the new copy) pass, it has been idle
+#       >= 30 min, no other live session has its name, the launch ledger lists it (no command-line fallback), and
+#       <dir> is a clean checkout of the same repo on <b> whose head equals <b> on the remote (git ls-remote).
+#       If the remote branch was deleted on merge, --merged-pr <N> must show that PR MERGED from <b> at exactly
+#       the local head. SIGTERM only, then closes by tty, and prints how to resume it (claude --resume <id>).
 #
 # There is no colour flag in the claude CLI, so the person types /color in the new window.
 # The first launch in each terminal app triggers a macOS Automation prompt ("allow to control
@@ -234,6 +243,78 @@ end tell")" ;;
   esac
 }
 
+# --- checks shared by close and close-finished (each refuses, exit 3, on a miss; never in a subshell) --------
+guard_not_caller() { # the pid must not be this caller's own session
+  local anc; anc="$(real_ancestors)"
+  case "
+$anc
+" in *"
+$1
+"*) refuse "pid $1 is this caller's own session" ;; esac
+}
+check_target() { # check_target <pid> <name> <real dir>...: an idle claude session named <name>, in one of the dirs (or
+  # below), on a terminal. Sets SJ (its session record) and TTY.
+  local pid="$1" name="$2"; shift 2
+  p_alive "$pid" || refuse "pid $pid is not running"
+  [[ "$(basename -- "$(p_get "$pid" comm)")" == claude ]] || refuse "pid $pid is not a claude process ($(p_get "$pid" comm))"
+  SJ="$SESSIONS_DIR/$pid.json"
+  [[ -f "$SJ" ]] || refuse "no session record $SJ, so its name and idle status can't be confirmed"
+  [[ "$(json_str "$SJ" name)" == "$name" ]] || refuse "pid $pid is named '$(json_str "$SJ" name)', not '$name'"
+  [[ "$(json_str "$SJ" status)" == idle ]] || refuse "pid $pid is not idle (status '$(json_str "$SJ" status)')"
+  local have d ok=""
+  have="$(p_get "$pid" cwd)"; [[ -n "$have" ]] && have="$(real_dir "$have" || echo "$have")"
+  for d in "$@"; do [[ -n "$have" && ( "$have" == "$d" || "$have" == "$d"/* ) ]] && ok=1; done
+  [[ -n "$ok" ]] || refuse "pid $pid runs in '$have', not in $*"
+  TTY="$(p_get "$pid" tty)"
+  [[ -n "$TTY" && "$TTY" != "??" ]] || refuse "pid $pid has no terminal"
+}
+launch_evidence() { # launch_evidence <pid> <name> <any|ledger-only>: sets EVIDENCE.
+  # The ledger line the runner wrote (pid + start time + name), or, for `close` only, the launcher's exact command
+  # line with a worker brief (windows opened before the ledger existed).
+  local pid="$1" name="$2" lstart args
+  EVIDENCE=""
+  lstart="$(p_get "$pid" lstart)"
+  if [[ -f "$LEDGER" ]] && awk -F'\t' -v p="$pid" -v s="$lstart" -v n="$name" '$1 == p && $2 == s && $3 == n { f = 1 } END { exit !f }' "$LEDGER"; then
+    EVIDENCE="launch ledger"
+  elif [[ "$3" == any ]]; then
+    args="$(p_get "$pid" args)"
+    case "$args" in *" -n $name You are a worker session reporting to "*) EVIDENCE="launcher command line" ;; esac
+  fi
+  [[ -n "$EVIDENCE" || "$3" == any ]] || refuse "pid $pid has no line in the launch ledger ($LEDGER), so it can't be shown that MASTER launched it"
+  [[ -n "$EVIDENCE" ]] || refuse "pid $pid was not started by launch-session (no ledger entry, no launcher command line)"
+}
+check_no_wakes() { # check_no_wakes <pid>: no background shell, nothing pending in its transcript. Uses SJ; sets SID.
+  local pid="$1" child shells="" transcript reason
+  while IFS= read -r child; do
+    [[ -n "$child" ]] && is_shell "$(p_get "$child" comm)" && shells="$shells $(basename -- "$(p_get "$child" comm)")($child)"
+  done < <(p_child_pids "$pid")
+  [[ -z "$shells" ]] || refuse "pid $pid still has a background shell running (${shells# }); it must stop its own background tasks first"
+  SID="$(json_str "$SJ" sessionId)"
+  [[ "$SID" =~ ^[A-Za-z0-9-]+$ ]] || refuse "session record has no usable sessionId"
+  transcript="$(ls "$PROJECTS_DIR"/*/"$SID".jsonl 2>/dev/null | head -n 1 || true)"
+  [[ -n "$transcript" ]] || refuse "transcript for session $SID not found, so its scheduled wakes can't be checked"
+  reason="$(transcript_wakes_clear "$transcript")" || refuse "pid $pid may still hold a scheduled wake: $reason"
+}
+terminal_app() { # terminal_app <pid>: sets APP, the terminal app hosting it (read before it exits)
+  local c; APP=""
+  while IFS= read -r c; do
+    case "$(basename -- "$c")" in Terminal) APP=Terminal; break ;; iTerm2|iTermServer*) APP=iTerm; break ;; ghostty|Ghostty) APP=Ghostty; break ;; esac
+  done < <(ancestor_comms "$1")
+}
+terminate() { # terminate <pid> <name>: SIGTERM only, then wait for the exit; exit 4 if it is still running
+  local pid="$1" waited=0
+  if [[ -n "$FAKE" ]]; then
+    echo "kill -TERM $pid" >> "$FAKE/actions.log"; [[ -f "$FAKE/$pid/stubborn" ]] || rm -rf "${FAKE:?}/$pid"
+  else
+    kill -TERM "$pid"
+  fi
+  while p_alive "$pid" && [[ $waited -lt $CLOSE_WAIT ]]; do sleep 1; waited=$((waited + 1)); done
+  if p_alive "$pid"; then
+    echo "NOT CLOSED: pid $pid ($2) is still running ${CLOSE_WAIT}s after SIGTERM. It is never sent SIGKILL; tell the owner." >&2
+    exit 4
+  fi
+}
+
 cmd_close() {
   local pid="${1:-}"; shift || true
   local name="" cwd="" keep=""
@@ -250,84 +331,122 @@ cmd_close() {
   [[ "$name" =~ ^[A-Za-z0-9._-]+$ ]] || refuse "bad name"
   [[ "$keep" =~ ^[0-9]+$ ]] || refuse "bad --keep-pid"
   [[ "$pid" != "$keep" ]] || refuse "pid and --keep-pid are the same session; never close the new copy"
-  local anc; anc="$(real_ancestors)"
-  case "
-$anc
-" in *"
-$pid
-"*) refuse "pid $pid is this caller's own session" ;; esac
+  guard_not_caller "$pid"
 
   # The old copy.
-  p_alive "$pid" || refuse "pid $pid is not running"
-  [[ "$(basename -- "$(p_get "$pid" comm)")" == claude ]] || refuse "pid $pid is not a claude process ($(p_get "$pid" comm))"
-  local sj="$SESSIONS_DIR/$pid.json"
-  [[ -f "$sj" ]] || refuse "no session record $sj, so its name and idle status can't be confirmed"
-  [[ "$(json_str "$sj" name)" == "$name" ]] || refuse "pid $pid is named '$(json_str "$sj" name)', not '$name'"
-  [[ "$(json_str "$sj" status)" == idle ]] || refuse "pid $pid is not idle (status '$(json_str "$sj" status)')"
-  local want have
-  want="$(real_dir "$cwd")" || true; [[ -n "$want" ]] || refuse "--expect-cwd $cwd is not a directory"
-  have="$(p_get "$pid" cwd)"; [[ -n "$have" ]] && have="$(real_dir "$have" || echo "$have")"
-  [[ -n "$have" && ( "$have" == "$want" || "$have" == "$want"/* ) ]] || refuse "pid $pid runs in '$have', not in $want"
-  local tty; tty="$(p_get "$pid" tty)"
-  [[ -n "$tty" && "$tty" != "??" ]] || refuse "pid $pid has no terminal"
-
-  # Started by this launcher: the ledger line its runner wrote (pid + start time + name), or, for windows
-  # opened before the ledger existed, the launcher's exact command line with a worker brief.
-  local lstart args evidence=""
-  lstart="$(p_get "$pid" lstart)"
-  if [[ -f "$LEDGER" ]] && awk -F'\t' -v p="$pid" -v s="$lstart" -v n="$name" '$1 == p && $2 == s && $3 == n { f = 1 } END { exit !f }' "$LEDGER"; then
-    evidence="launch ledger"
-  else
-    args="$(p_get "$pid" args)"
-    case "$args" in *" -n $name You are a worker session reporting to "*) evidence="launcher command line" ;; esac
-  fi
-  [[ -n "$evidence" ]] || refuse "pid $pid was not started by launch-session (no ledger entry, no launcher command line)"
-
-  # No wake left in the old copy: no background shell, and nothing pending in its transcript.
-  local child shells=""
-  while IFS= read -r child; do
-    [[ -n "$child" ]] && is_shell "$(p_get "$child" comm)" && shells="$shells $(basename -- "$(p_get "$child" comm)")($child)"
-  done < <(p_child_pids "$pid")
-  [[ -z "$shells" ]] || refuse "pid $pid still has a background shell running (${shells# }); it must stop its own background tasks first"
-  local sid transcript reason
-  sid="$(json_str "$sj" sessionId)"
-  [[ "$sid" =~ ^[A-Za-z0-9-]+$ ]] || refuse "session record has no usable sessionId"
-  transcript="$(ls "$PROJECTS_DIR"/*/"$sid".jsonl 2>/dev/null | head -n 1 || true)"
-  [[ -n "$transcript" ]] || refuse "transcript for session $sid not found, so its scheduled wakes can't be checked"
-  reason="$(transcript_wakes_clear "$transcript")" || refuse "pid $pid may still hold a scheduled wake: $reason"
+  local want; want="$(real_dir "$cwd")" || true; [[ -n "$want" ]] || refuse "--expect-cwd $cwd is not a directory"
+  check_target "$pid" "$name" "$want"
+  launch_evidence "$pid" "$name" any
+  check_no_wakes "$pid"
 
   # The new copy.
   p_alive "$keep" || refuse "the new session (pid $keep) is not running"
   [[ "$(basename -- "$(p_get "$keep" comm)")" == claude ]] || refuse "the new session (pid $keep) is not a claude process"
   local kj="$SESSIONS_DIR/$keep.json"
   [[ -f "$kj" && "$(json_str "$kj" name)" == "$name" ]] || refuse "the new session (pid $keep) is not named '$name'"
-  local s_old s_new; s_old="$(json_num "$sj" startedAt)"; s_new="$(json_num "$kj" startedAt)"
+  local s_old s_new; s_old="$(json_num "$SJ" startedAt)"; s_new="$(json_num "$kj" startedAt)"
   [[ -n "$s_old" && -n "$s_new" && "$s_new" -gt "$s_old" ]] || refuse "pid $keep did not start after pid $pid, so it is not the newer copy"
-  [[ "$(p_get "$keep" tty)" != "$tty" ]] || refuse "the new session shares the old one's terminal"
+  [[ "$(p_get "$keep" tty)" != "$TTY" ]] || refuse "the new session shares the old one's terminal"
 
-  # Which terminal app hosts it (read before it exits).
-  local app="" c
-  while IFS= read -r c; do
-    case "$(basename -- "$c")" in Terminal) app=Terminal; break ;; iTerm2|iTermServer*) app=iTerm; break ;; ghostty|Ghostty) app=Ghostty; break ;; esac
-  done < <(ancestor_comms "$pid")
-
-  # Act: SIGTERM only, then wait for the exit.
-  if [[ -n "$FAKE" ]]; then
-    echo "kill -TERM $pid" >> "$FAKE/actions.log"; [[ -f "$FAKE/$pid/stubborn" ]] || rm -rf "${FAKE:?}/$pid"
-  else
-    kill -TERM "$pid"
-  fi
-  local waited=0
-  while p_alive "$pid" && [[ $waited -lt $CLOSE_WAIT ]]; do sleep 1; waited=$((waited + 1)); done
-  if p_alive "$pid"; then
-    echo "NOT CLOSED: pid $pid ($name) is still running ${CLOSE_WAIT}s after SIGTERM. It is never sent SIGKILL; tell the owner." >&2
-    exit 4
-  fi
-  local win; win="$(close_window "$app" "$tty")"
-  echo "CLOSED: old '$name' pid $pid on $tty (${app:-unknown terminal}; started by this launcher, from the $evidence)"
+  terminal_app "$pid"
+  terminate "$pid" "$name"
+  local win; win="$(close_window "$APP" "$TTY")"
+  echo "CLOSED: old '$name' pid $pid on $TTY (${APP:-unknown terminal}; started by this launcher, from the $EVIDENCE)"
   echo "  window: $win"
   if p_alive "$keep"; then echo "  kept: new '$name' pid $keep is still running"
   else echo "  WARNING: the new '$name' pid $keep is no longer running; tell the owner now" >&2; exit 5; fi
+}
+
+# close-finished: a FINISHED worker (SKILL.md Safety rule 6b). MASTER has already confirmed what a script can't see:
+# FINAL report >= 30 min ago, every PR merged and verified live, no post-merge step or open question waiting on it.
+# This checks the rest and refuses (exit 3, nothing touched) on any miss.
+pr_facts() { # pr_facts <dir> <pr>: sets PR_STATE PR_BRANCH PR_HEAD from gh, or refuses
+  local line
+  line="$(cd "$1" && gh pr view "$2" --json state,headRefName,headRefOid --jq '.state + " " + .headRefName + " " + .headRefOid' 2>/dev/null)" \
+    || refuse "gh could not read PR #$2, so its merge can't be confirmed"
+  read -r PR_STATE PR_BRANCH PR_HEAD <<< "$line" || true
+  [[ "$PR_STATE" == MERGED ]] || refuse "PR #$2 is ${PR_STATE:-unknown}, not MERGED"
+  [[ "$PR_BRANCH" == "$BRANCH" ]] || refuse "PR #$2 is from branch '$PR_BRANCH', not '$BRANCH'"
+}
+cmd_close_finished() {
+  local pid="${1:-}"; shift || true
+  local name="" cwd="" wt="" remote=origin pr="" min_idle=30
+  BRANCH=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --expect-name) name="${2:-}"; shift 2 ;;
+      --expect-cwd) cwd="${2:-}"; shift 2 ;;
+      --worktree) wt="${2:-}"; shift 2 ;;
+      --expect-branch) BRANCH="${2:-}"; shift 2 ;;
+      --remote) remote="${2:-}"; shift 2 ;;
+      --merged-pr) pr="${2:-}"; shift 2 ;;
+      --min-idle-minutes) min_idle="${2:-}"; shift 2 ;;
+      *) refuse "unknown option $1" ;;
+    esac
+  done
+  [[ "$pid" =~ ^[0-9]+$ && "$pid" -gt 1 ]] || refuse "close-finished needs the finished session's pid first"
+  [[ -n "$name" && -n "$cwd" && -n "$wt" && -n "$BRANCH" ]] || refuse "close-finished needs --expect-name, --expect-cwd, --worktree and --expect-branch"
+  [[ "$name" =~ ^[A-Za-z0-9._-]+$ ]] || refuse "bad name"
+  [[ "$remote" =~ ^[A-Za-z0-9._-]+$ ]] || refuse "bad --remote"
+  [[ -z "$pr" || "$pr" =~ ^[0-9]+$ ]] || refuse "bad --merged-pr"
+  [[ "$min_idle" =~ ^[0-9]+$ && "$min_idle" -ge 30 ]] || refuse "--min-idle-minutes can only raise the 30-minute floor"
+  git check-ref-format --branch "$BRANCH" >/dev/null 2>&1 || refuse "bad --expect-branch"
+  guard_not_caller "$pid"
+
+  # The session: idle, named, in the repo or the worktree, launched by MASTER, idle long enough, alone with its name.
+  local want wtdir
+  want="$(real_dir "$cwd")" || true; [[ -n "$want" ]] || refuse "--expect-cwd $cwd is not a directory"
+  wtdir="$(real_dir "$wt")" || true; [[ -n "$wtdir" ]] || refuse "--worktree $wt is not a directory"
+  check_target "$pid" "$name" "$want" "$wtdir"
+  local since now_ms idle_min
+  since="$(json_num "$SJ" statusUpdatedAt)"
+  [[ -n "$since" ]] || refuse "the session record has no statusUpdatedAt, so how long it has been idle can't be confirmed"
+  now_ms=$(( $(date +%s) * 1000 ))
+  idle_min=$(( (now_ms - since) / 60000 ))
+  [[ $idle_min -ge $min_idle ]] || refuse "pid $pid has been idle $idle_min min, under the $min_idle-minute floor"
+  local f op other=""
+  for f in "$SESSIONS_DIR"/*.json; do
+    [[ -f "$f" && "$f" != "$SJ" && "$(json_str "$f" name)" == "$name" ]] || continue
+    op="$(json_num "$f" pid)"; [[ -n "$op" ]] || op="$(basename "$f" .json)"
+    p_alive "$op" && other="$other $op"
+  done
+  [[ -z "$other" ]] || refuse "another live session is named '$name' (pid${other}); that is a restart overlap, not a finished worker"
+  launch_evidence "$pid" "$name" ledger-only
+  check_no_wakes "$pid"
+
+  # The work: the worktree is a checkout of the same repo, on the branch, clean, and its head is on the remote.
+  local gc1 gc2
+  gc1="$(cd "$want" 2>/dev/null && cd "$(git rev-parse --git-common-dir 2>/dev/null)" 2>/dev/null && pwd -P)" || true
+  gc2="$(cd "$wtdir" 2>/dev/null && cd "$(git rev-parse --git-common-dir 2>/dev/null)" 2>/dev/null && pwd -P)" || true
+  [[ -n "$gc1" && "$gc1" == "$gc2" ]] || refuse "--worktree $wtdir is not a checkout of the repo at $want"
+  local on; on="$(git -C "$wtdir" symbolic-ref --quiet --short HEAD 2>/dev/null)" || true
+  [[ "$on" == "$BRANCH" ]] || refuse "the worktree is on '${on:-a detached HEAD}', not '$BRANCH'"
+  local dirty; dirty="$(git -C "$wtdir" status --porcelain 2>/dev/null)" || refuse "git status failed in $wtdir"
+  [[ -z "$dirty" ]] || refuse "the worktree $wtdir has uncommitted or untracked changes ($(printf '%s\n' "$dirty" | wc -l | tr -d ' ') path(s))"
+  local head rline rhead proof
+  head="$(git -C "$wtdir" rev-parse HEAD 2>/dev/null)" || refuse "no commit checked out in $wtdir"
+  rline="$(GIT_TERMINAL_PROMPT=0 git -C "$wtdir" ls-remote --heads "$remote" "refs/heads/$BRANCH" 2>/dev/null)" \
+    || refuse "git ls-remote $remote failed (offline, or no such remote), so the push can't be confirmed"
+  rhead="$(printf '%s\n' "$rline" | awk -v r="refs/heads/$BRANCH" '$2 == r { print $1; exit }')"
+  if [[ -n "$rhead" ]]; then
+    [[ "$rhead" == "$head" ]] || refuse "branch '$BRANCH' is ${head:0:12} here but ${rhead:0:12} on $remote: unpushed or diverged work"
+    proof="$remote/$BRANCH matches the local head ${head:0:12}"
+    if [[ -n "$pr" ]]; then pr_facts "$wtdir" "$pr"; proof="$proof; PR #$pr is MERGED"; fi
+  elif [[ -n "$pr" ]]; then
+    pr_facts "$wtdir" "$pr"
+    [[ "$PR_HEAD" == "$head" ]] || refuse "PR #$pr merged ${PR_HEAD:0:12} but the local head is ${head:0:12}: work after the merge was never pushed"
+    proof="'$BRANCH' is gone from $remote (deleted on merge); PR #$pr merged exactly the local head ${head:0:12}"
+  else
+    refuse "branch '$BRANCH' is not on $remote (deleted after merge?); pass --merged-pr <N> to prove the local head was merged"
+  fi
+
+  terminal_app "$pid"
+  terminate "$pid" "$name"
+  local win; win="$(close_window "$APP" "$TTY")"
+  echo "CLOSED: finished '$name' pid $pid on $TTY (${APP:-unknown terminal}; started by this launcher, from the $EVIDENCE)"
+  echo "  window: $win"
+  echo "  work: $proof; worktree clean"
+  echo "  resume: cd $want && claude --resume $SID"
 }
 
 # children [<claude pid> | self]: this session's own live child processes, for a handover or a PAUSE. Shells
@@ -416,8 +535,9 @@ case "$cmd" in
     [[ -n "$note" && -n "$report" ]] || die "check-wakes needs --note and --report"
     rc=0; check_wakes "$note" "$report" || rc=$?; exit $rc ;;
   close) cmd_close "$@"; exit 0 ;;
+  close-finished) cmd_close_finished "$@"; exit 0 ;;
   run|restart) ;;
-  *) sed -n '2,38p' "$0"; exit 2 ;;
+  *) sed -n '2,47p' "$0"; exit 2 ;;
 esac
 
 repo= model= effort= name= brief= term= master= header= note=

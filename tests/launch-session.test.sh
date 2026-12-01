@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Tests for skills/master/bin/launch-session: who, check-wakes, restart (brief only) and close.
+# Tests for skills/master/bin/launch-session: who, check-wakes, restart (brief only), close and close-finished.
 # Run: bash tests/launch-session.test.sh
 # close runs against a FAKE process table (LAUNCH_SESSION_FAKE_PROC): nothing real is signalled and no window
 # is touched. The only real processes used are this test's own shell and a `sleep`, and both must be refused.
@@ -164,6 +164,132 @@ contains "  ...naming its command"                               "is not a claud
 lacks "script never uses SIGKILL"  "kill -9" "$(grep -v '^#' "$LS")"
 lacks "script never uses -KILL"    "-KILL" "$(grep -v '^#' "$LS")"
 
+
+# --- close-finished: a finished worker (real git on a local bare remote; fake process table; stub gh) -------
+FIN=90021 FIN_START='Mon 30 Nov 09:00:00 2026'
+G() { git -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false -c init.defaultBranch=main "$@" >/dev/null 2>&1; }
+WT="$T/wt-x"; RMT="$T/remote.git"; OTHER="$T/other-repo"
+mkdir -p "$T/fakebin"
+printf '#!/bin/sh\n[ -n "$FAKE_GH_FAIL" ] && exit 1\necho "$FAKE_GH_OUT"\n' > "$T/fakebin/gh"; chmod +x "$T/fakebin/gh"
+fin_record() { # fin_record <status> <minutes idle | none> [name]
+  local upd=""; [ "$2" = none ] || upd=",\"statusUpdatedAt\":$(( ($(date +%s) - $2 * 60) * 1000 ))"
+  printf '{"pid":%s,"sessionId":"sid-fin","cwd":"%s","startedAt":3000,"name":"%s","status":"%s"%s}' \
+    "$FIN" "$WT" "${3:-acme-done}" "$1" "$upd" > "$H/.claude/sessions/$FIN.json"
+}
+fixture_fin() { # a finished worker: idle 45 min in its own Terminal window, branch feat/x pushed, worktree clean
+  fixture; rm -f "$H/.claude/sessions/$OLD.json" "$H/.claude/sessions/$NEW.json"; rm -rf "${F:?}/$OLD" "${F:?}/$NEW"
+  rm -rf "$RMT" "$REPO/.git" "$WT" "$OTHER"
+  G init --bare "$RMT"; G -C "$REPO" init; G -C "$REPO" commit --allow-empty -m init
+  G -C "$REPO" remote add origin "$RMT"; G -C "$REPO" push origin main
+  G -C "$REPO" worktree add -b feat/x "$WT"; G -C "$WT" commit --allow-empty -m work; G -C "$WT" push origin feat/x
+  G init "$OTHER"; G -C "$OTHER" commit --allow-empty -m other
+  proc 90018 Terminal 1 '??'; proc 90019 login 90018 ttys905; proc 90020 -zsh 90019 ttys905 "$WT"
+  proc $FIN claude 90020 ttys905 "$WT"; printf '%s' "$FIN_START" > "$F/$FIN/lstart"
+  fin_record idle 45
+  printf '%s\t%s\t%s\t%s\n' "$FIN" "$FIN_START" acme-done "$REPO" > "$H/.claude/launch-session.launched"
+  : > "$H/.claude/projects/-tmp-repo/sid-fin.jsonl"
+}
+fin() { HOME="$H" LAUNCH_SESSION_FAKE_PROC="$F" LAUNCH_SESSION_CLOSE_WAIT=1 PATH="$T/fakebin:$PATH" bash "$LS" close-finished "$@" 2>&1; }
+std_fin() { fin $FIN --expect-name acme-done --expect-cwd "$REPO" --worktree "$WT" --expect-branch feat/x "$@"; }
+head_x() { git -C "$WT" rev-parse HEAD; }
+
+fixture_fin
+out=$(std_fin); rc=$?
+expect   "close-finished: a finished, pushed, idle worker exits 0"   0 "$rc"
+contains "  ...reports CLOSED with pid and tty"                       "CLOSED: finished 'acme-done' pid $FIN on ttys905 (Terminal" "$out"
+contains "  ...from the launch ledger"                                "from the launch ledger" "$out"
+contains "  ...names the ls-remote proof"                             "origin/feat/x matches the local head" "$out"
+contains "  ...prints how to resume it"                               "claude --resume sid-fin" "$out"
+contains "  ...sent SIGTERM to its pid"                               "kill -TERM $FIN" "$(cat "$F/actions.log")"
+contains "  ...closed its Terminal window by tty"                     'tty of t is "/dev/ttys905"' "$(cat "$F/actions.log")"
+
+fixture_fin; G -C "$WT" push origin --delete feat/x
+out=$(FAKE_GH_OUT="MERGED feat/x $(head_x)" std_fin --merged-pr 7); rc=$?
+expect   "close-finished: branch deleted on merge, PR merged at the local head: exit 0" 0 "$rc"
+contains "  ...says the PR is the proof"                              "PR #7 merged exactly the local head" "$out"
+
+fixture_fin
+contains "close-finished: --merged-pr with the branch still on the remote" "PR #7 is MERGED" "$(FAKE_GH_OUT="MERGED feat/x whatever" std_fin --merged-pr 7)"
+
+fixture_fin; fin_record idle 600
+contains "close-finished: a long idle is fine"                        "CLOSED:" "$(std_fin --min-idle-minutes 120)"
+
+# Refusals: exit 3 and nothing in actions.log.
+refused_fin() { # refused_fin <label> <expected text> <setup> [extra args...]
+  local label="$1" want="$2" setup="$3"; shift 3
+  unset FAKE_GH_OUT FAKE_GH_FAIL; fixture_fin; "$setup"
+  local out rc; out=$(std_fin "$@"); rc=$?
+  if [ "$rc" = 3 ] && [ ! -s "$F/actions.log" ]; then contains "close-finished refuses: $label" "$want" "$out"
+  else bad "close-finished refuses: $label" "exit 3, no actions" "rc=$rc actions=[$(cat "$F/actions.log")] $out"; fi
+}
+f_busy()        { fin_record busy 45; }
+f_recent()      { fin_record idle 5; }
+f_no_since()    { fin_record idle none; }
+f_other_name()  { fin_record idle 45 acme-other; }
+f_cwd()         { printf '%s' "$OTHER" > "$F/$FIN/cwd"; }
+f_no_ledger()   { rm "$H/.claude/launch-session.launched"; printf 'claude -n acme-done You are a worker session reporting to acme-MASTER.' > "$F/$FIN/args"; }
+f_twin()        { proc 90030 claude 1 ttys906 "$WT"; printf '{"pid":90030,"sessionId":"s2","name":"acme-done","status":"busy","startedAt":4000}' > "$H/.claude/sessions/90030.json"; }
+f_bg_shell()    { proc 90025 /bin/zsh $FIN ttys905; }
+f_wake()        { printf '%s\n' "$WAKE_PENDING" > "$H/.claude/projects/-tmp-repo/sid-fin.jsonl"; }
+f_untracked()   { : > "$WT/notes.txt"; }
+f_modified()    { printf 'x' > "$WT/tracked"; G -C "$WT" add tracked; }
+f_other_branch(){ G -C "$WT" checkout -b feat/y; }
+f_unpushed()    { G -C "$WT" commit --allow-empty -m later; }
+f_behind()      { G -C "$WT" commit --allow-empty -m pushed; G -C "$WT" push origin feat/x; G -C "$WT" reset --hard HEAD~1; }
+f_deleted()     { G -C "$WT" push origin --delete feat/x; }
+f_del_open()    { f_deleted; export FAKE_GH_OUT="OPEN feat/x $(head_x)"; }
+f_del_moved()   { f_deleted; export FAKE_GH_OUT="MERGED feat/x 0123456789abcdef0123456789abcdef01234567"; }
+f_del_branch()  { f_deleted; export FAKE_GH_OUT="MERGED feat/z $(head_x)"; }
+f_del_ghfail()  { f_deleted; export FAKE_GH_FAIL=1; }
+f_open_pr()     { export FAKE_GH_OUT="OPEN feat/x $(head_x)"; }
+f_dead()        { rm -rf "${F:?}/$FIN"; }
+f_no_tty()      { printf '??' > "$F/$FIN/tty"; }
+
+refused_fin "worker busy"                         "is not idle (status 'busy')"          f_busy
+refused_fin "idle under 30 min"                   "under the 30-minute floor"            f_recent
+refused_fin "no statusUpdatedAt"                  "how long it has been idle can't be confirmed" f_no_since
+refused_fin "a floor under 30 min"                "can only raise the 30-minute floor"   noop --min-idle-minutes 10
+refused_fin "name differs"                        "is named 'acme-other', not 'acme-done'" f_other_name
+refused_fin "cwd outside repo and worktree"       "other-repo', not in"                 f_cwd
+refused_fin "not in the ledger (argv is not enough)" "no line in the launch ledger"      f_no_ledger
+refused_fin "another live session has the name"   "restart overlap"                      f_twin
+refused_fin "background shell still running"      "still has a background shell"         f_bg_shell
+refused_fin "loop wakeup still pending"           "last ScheduleWakeup was not a stop"   f_wake
+refused_fin "untracked file in the worktree"      "uncommitted or untracked changes (1 path(s))" f_untracked
+refused_fin "staged change in the worktree"       "uncommitted or untracked changes"     f_modified
+refused_fin "worktree on another branch"          "is on 'feat/y', not 'feat/x'"         f_other_branch
+refused_fin "local commit not pushed"             "unpushed or diverged work"            f_unpushed
+refused_fin "remote ahead of local"               "unpushed or diverged work"            f_behind
+refused_fin "branch gone, no --merged-pr"         "pass --merged-pr <N>"                 f_deleted
+refused_fin "branch gone, PR not merged"          "PR #7 is OPEN, not MERGED"            f_del_open --merged-pr 7
+refused_fin "branch gone, PR merged another head" "work after the merge was never pushed" f_del_moved --merged-pr 7
+refused_fin "branch gone, PR from another branch" "from branch 'feat/z', not 'feat/x'"  f_del_branch --merged-pr 7
+refused_fin "branch gone, gh fails"               "gh could not read PR #7"              f_del_ghfail --merged-pr 7
+refused_fin "--merged-pr not merged (branch present)" "PR #7 is OPEN, not MERGED"        f_open_pr --merged-pr 7
+refused_fin "remote unreachable"                  "git ls-remote nosuch failed"          noop --remote nosuch
+refused_fin "pid not running"                     "is not running"                       f_dead
+refused_fin "no terminal"                         "has no terminal"                      f_no_tty
+unset FAKE_GH_OUT FAKE_GH_FAIL
+
+fixture_fin; printf '%s' "$REPO" > "$F/$FIN/cwd"
+out=$(fin $FIN --expect-name acme-done --expect-cwd "$REPO" --worktree "$OTHER" --expect-branch main); rc=$?
+expect   "close-finished refuses: worktree from another repo (exit 3)" 3 "$rc"
+contains "  ...saying so"                                             "is not a checkout of the repo at" "$out"
+fixture_fin; out=$(fin $FIN --expect-name acme-done --expect-cwd "$REPO" --expect-branch feat/x); rc=$?
+expect   "close-finished refuses: missing --worktree (exit 3)"        3 "$rc"
+fixture_fin; out=$(std_fin --merged-pr abc); rc=$?
+expect   "close-finished refuses: non-numeric --merged-pr (exit 3)"   3 "$rc"
+fixture_fin; out=$(fin $FIN --expect-name acme-done --expect-cwd "$REPO" --worktree "$WT" --expect-branch 'bad..name'); rc=$?
+expect   "close-finished refuses: an invalid branch name (exit 3)"    3 "$rc"
+
+fixture_fin; touch "$F/$FIN/stubborn"; out=$(std_fin); rc=$?
+expect   "close-finished: still alive after SIGTERM exits 4"          4 "$rc"
+lacks    "  ...and closed no window"                                  "osascript" "$(cat "$F/actions.log")"
+
+out=$(HOME="$H" bash "$LS" close-finished $$ --expect-name acme-done --expect-cwd "$REPO" --worktree "$WT" --expect-branch feat/x 2>&1); rc=$?
+expect   "real: close-finished refuses the caller's own session (exit 3)" 3 "$rc"
+contains "  ...naming it as the caller's own"                        "this caller's own session" "$out"
+rm -rf "$REPO/.git"
 
 # --- children: a session's own live child processes --------------------------------------------------------
 fixture
