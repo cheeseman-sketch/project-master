@@ -25,8 +25,19 @@ may only tighten the safety rules, so the rule moved into the plugin with every 
   worktree is a checkout of the same repo, on the branch, clean, at the head `git ls-remote` reports. When the
   branch was deleted on merge, `--merged-pr N` must show that PR MERGED from the branch at exactly the local
   head. Refuses with exit 3 on any miss and touches nothing; prints `claude --resume <id>` after a close.
+- master, wrapup, hook: the profile is read from the remote, never from a possibly stale checkout. New
+  `skills/master/bin/read-profile` fetches the default branch and prints `origin/<default>:.claude/master.md` with
+  its SHA256. That hash is now the Safety rule 2 approval hash; it is the same bytes as the committed file, so
+  existing approvals of an up-to-date profile still match. If the fetch fails it uses the last-known origin ref,
+  then the local branch, then the working tree, and says so in a `NOTE:`. It also notes a working-tree copy that
+  differs or a checkout that is behind. The handover hook reads the last-known origin ref without fetching. Found
+  2026-11-30 when a MASTER read a profile from a checkout 57 commits behind origin and missed a newly approved
+  Verify-now check; a worker's wrap then compared an old hash and wrongly skipped a step.
 - Tests: close-finished's happy paths and every refusal in `tests/launch-session.test.sh`. They use real git on
-  a local bare remote, a stub `gh` and the fake process table, so nothing real is closed.
+  a local bare remote, a stub `gh` and the fake process table, so nothing real is closed. New
+  `tests/read-profile.test.sh` covers a remote ahead of the checkout, up to date, a detached checkout, a failed
+  fetch, `--no-fetch`, no remote, no git, an uncommitted profile, no profile and a non-`main` default branch,
+  plus a hook case.
 
 ## 0.3.0 — 2026-11-26
 

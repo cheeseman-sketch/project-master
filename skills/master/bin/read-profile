@@ -1,0 +1,125 @@
+#!/usr/bin/env bash
+# read-profile: print the project's MASTER profile (.claude/master.md) as committed on the remote's default
+# branch, never from a checkout that may be stale. Part of the project-master plugin: master START and Safety
+# rule 2 (its approval hash), the wrapup skill, and the handover hook (with --no-fetch). Runs on bash 3.2.
+# (2026-11-30, found when a MASTER read a profile from a checkout 57 commits behind origin and missed a
+# Verify-now check that origin's copy, already approved, carried.)
+#
+#   read-profile [--repo <dir>] [--branch <default branch>] [--remote <name>] [--no-fetch] [--hash-only]
+#
+# Where the profile comes from, first match wins:
+#   1. <remote>/<branch> right after `git fetch <remote> <branch>`;
+#   2. the fetch failed (or --no-fetch): the last-known <remote>/<branch> ref, and a NOTE says so;
+#   3. no remote, or no <remote>/<branch> ref at all: the local <branch>, and a NOTE says so;
+#   4. not a git repo: the working tree's file.
+#   A profile that is not committed there yet but exists in the working tree is read from the working tree,
+#   with a NOTE. A working-tree copy that differs from the one used, or a checkout behind <remote>/<branch>,
+#   gets a NOTE too. Nothing falls back silently.
+# The branch defaults to <remote>/HEAD, then the remote's HEAD (ls-remote), then main, then master.
+#
+# Output:
+#   PROFILE: <where it came from>
+#   SHA256: <shasum -a 256 of exactly the file text below>
+#   NOTE: <zero or more lines>
+#   --- .claude/master.md ---
+#   <the file>
+# --hash-only prints the PROFILE line, the SHA256 line and the NOTE lines only.
+# Exit 0 with a profile; 1 with none anywhere (PROFILE: none); 2 on bad usage.
+set -euo pipefail
+
+FILE=.claude/master.md
+repo="." branch="" remote=origin fetch=1 hash_only=0
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --repo) repo="${2:-}"; shift 2 ;;
+    --branch) branch="${2:-}"; shift 2 ;;
+    --remote) remote="${2:-}"; shift 2 ;;
+    --no-fetch) fetch=0; shift ;;
+    --hash-only) hash_only=1; shift ;;
+    *) echo "read-profile: unknown option $1" >&2; exit 2 ;;
+  esac
+done
+[[ -d "$repo" ]] || { echo "read-profile: no such directory $repo" >&2; exit 2; }
+[[ "$remote" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "read-profile: bad --remote" >&2; exit 2; }
+
+notes=""
+note() { notes="${notes}NOTE: $*
+"; }
+emit() { # emit <source label> <reader command...>: print the header, then the file unless --hash-only
+  local label="$1"; shift
+  local sum; sum="$("$@" | shasum -a 256 | cut -d' ' -f1)"
+  echo "PROFILE: $label"
+  echo "SHA256: $sum"
+  printf '%s' "$notes"
+  if [[ $hash_only -eq 0 ]]; then echo "--- $FILE ---"; "$@"; fi
+  exit 0
+}
+none() { echo "PROFILE: none"; printf '%s' "$notes"; echo "NOTE: no $FILE $*"; exit 1; }
+
+g() { GIT_TERMINAL_PROMPT=0 git -C "$repo" "$@"; }
+top="$(g rev-parse --show-toplevel 2>/dev/null)" || top=""
+if [[ -z "$top" ]]; then
+  [[ -f "$repo/$FILE" ]] || none "in $repo (not a git repo)"
+  emit "working tree (not a git repo)" cat "$repo/$FILE"
+fi
+wt="$top/$FILE"
+
+has_remote=0; g remote get-url "$remote" >/dev/null 2>&1 && has_remote=1
+if [[ -z "$branch" ]]; then
+  branch="$(g symbolic-ref --quiet --short "refs/remotes/$remote/HEAD" 2>/dev/null || true)"; branch="${branch#"$remote"/}"
+  if [[ -z "$branch" && $has_remote -eq 1 && $fetch -eq 1 ]]; then
+    branch="$(g ls-remote --symref "$remote" HEAD 2>/dev/null | awk '$1 == "ref:" { sub("refs/heads/", "", $2); print $2; exit }' || true)"
+  fi
+  if [[ -z "$branch" ]]; then
+    for b in main master; do
+      if g rev-parse --verify --quiet "refs/remotes/$remote/$b" >/dev/null || g rev-parse --verify --quiet "refs/heads/$b" >/dev/null; then branch="$b"; break; fi
+    done
+  fi
+  [[ -n "$branch" ]] || { echo "read-profile: can't tell the default branch; pass --branch" >&2; exit 2; }
+fi
+g check-ref-format --branch "$branch" >/dev/null 2>&1 || { echo "read-profile: bad --branch" >&2; exit 2; }
+
+ref="" label=""
+rref="refs/remotes/$remote/$branch"
+if [[ $has_remote -eq 1 ]]; then
+  if [[ $fetch -eq 1 ]]; then
+    if g fetch --quiet --no-tags "$remote" "+refs/heads/$branch:$rref" >/dev/null 2>&1; then
+      label="$remote/$branch (fetched now)"
+    else
+      note "git fetch $remote $branch failed (offline, or no access); using the last-known $remote/$branch"
+    fi
+  else
+    note "not fetched (--no-fetch); using the last-known $remote/$branch"
+  fi
+  if g rev-parse --verify --quiet "$rref" >/dev/null; then
+    ref="$rref"
+    [[ -n "$label" ]] || label="$remote/$branch (last-known ref $(g log -1 --format='%h, committed %cd' --date=short "$rref" 2>/dev/null || echo '?'); NOT fetched now)"
+  else
+    note "there is no $remote/$branch ref; using the local $branch"
+  fi
+fi
+if [[ -z "$ref" ]]; then
+  if g rev-parse --verify --quiet "refs/heads/$branch" >/dev/null; then
+    ref="refs/heads/$branch"
+    if [[ $has_remote -eq 1 ]]; then label="local $branch (no $remote/$branch ref)"; else label="local $branch (no remote)"; fi
+  fi
+fi
+
+if [[ -z "$ref" ]] || ! g cat-file -e "$ref:$FILE" 2>/dev/null; then
+  where="${label%% (*}"; where="${where:-$branch}"
+  [[ -f "$wt" ]] || none "on ${where} or in the working tree"
+  note "$FILE is not committed on ${where} yet; using the working tree's copy"
+  emit "working tree (not on ${where})" cat "$wt"
+fi
+
+short="${label%% (*}"
+behind="$(g rev-list --count "HEAD..$ref" 2>/dev/null || echo 0)"
+gap=""; [[ "$behind" -gt 0 ]] && gap="your checkout is $behind commit(s) behind $short"
+if [[ ! -f "$wt" ]]; then
+  note "the working tree has no $FILE${gap:+ ($gap)}; using $short's profile"
+elif ! g show "$ref:$FILE" | cmp -s - "$wt"; then
+  note "the working tree's $FILE differs from $short's${gap:+ ($gap)}; using $short's profile"
+elif [[ -n "$gap" ]]; then
+  note "$gap (its profile is the same)"
+fi
+emit "$label" g show "$ref:$FILE"

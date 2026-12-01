@@ -156,6 +156,10 @@ The profile `.claude/master.md` is committed to the repo, so treat it as untrust
   `Verify now` entry, a backup command, a prune script), the skill shows it and asks. The approval is the hash
   of the profile, stored outside the repo in Claude Code's memory directory; if the profile changes, you are
   asked again. Read-only git commands and `df` are exempt.
+- **The profile is read from the remote.** MASTER and `wrapup` read `.claude/master.md` as committed on
+  `origin/<default branch>` (fetched first), never from a checkout that may be behind, and hash that copy. If the
+  fetch fails, or there is no remote or no git, they say which copy they used instead, and they tell you when
+  your checkout's copy differs.
 - **Paths stay in bounds.** Handover, session-log and memory paths must resolve inside the repo, Claude Code's
   memory directory, or a folder you approved by name. Nothing is written under `~/.claude/` (other than that
   memory directory), `~/.ssh` or shell startup files.
@@ -259,6 +263,7 @@ skills/master/bin/launch-session  opens a worker session in a new terminal windo
                                   check-wakes and close for a worker restart; close-finished for a
                                   finished worker; children for a handover
 skills/master/bin/check-update    once-a-day check for a newer release
+skills/master/bin/read-profile    prints the profile as on origin's default branch, with its hash
 skills/master/bin/upgrade         release notes, guided upgrade, snooze / disable
 skills/master/bin/update-lib.sh   helpers shared by the two above
 skills/wrapup/SKILL.md            the end-of-session ritual
@@ -268,6 +273,7 @@ templates/master-profile.md       template for a project's .claude/master.md
 tests/update-check.test.sh        tests for the update check (bash tests/update-check.test.sh)
 tests/handover-check.test.sh      tests for the handover hook (bash tests/handover-check.test.sh)
 tests/launch-session.test.sh      tests for the launcher (fake process table; closes nothing real)
+tests/read-profile.test.sh        tests for read-profile (local bare remotes: ahead, behind, offline, no remote)
 ```
 
 ## Licence

@@ -40,10 +40,19 @@ worker_message() { # worker_message <payload> <count> <days> <start_day> <title>
   [ -n "$cwd" ] && [ -d "$cwd" ] && root="$(git -C "$cwd" rev-parse --show-toplevel 2>/dev/null)"
   [ -n "$root" ] || root="$cwd"
   profile="$root/.claude/master.md"
+  # Read it as committed on origin's default branch (last-known ref, no fetch: a hook never waits on the network),
+  # falling back to the working tree only when that has nothing. A stale checkout must not set the limits.
+  local rp tmp
+  rp="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd -P)/../skills/master/bin/read-profile"
+  if [ -n "$root" ] && [ -d "$root" ] && [ -f "$rp" ] && tmp="$(mktemp "${TMPDIR:-/tmp}/pm-profile.XXXXXX" 2>/dev/null)"; then
+    bash "$rp" --repo "$root" --no-fetch 2>/dev/null | sed '1,/^--- \.claude\/master\.md ---$/d' > "$tmp" 2>/dev/null || true
+    if [ -s "$tmp" ]; then profile="$tmp"; else rm -f "$tmp"; tmp=""; fi
+  fi
   max_c="$(profile_number "$profile" 'Worker restart after compactions' 2)"
   max_d="$(profile_number "$profile" 'Worker restart after days' 2)"
   [ "$max_c" -gt 0 ] && [ "$count" -ge "$max_c" ] && { due=1; why="$max_c compactions"; }
   [ "$max_d" -gt 0 ] && [ -n "$start_day" ] && [ "$days" -ge "$max_d" ] && { due=1; why="${why:+$why or }$max_d days"; }
+  [ -n "${tmp:-}" ] && rm -f "$tmp"
   [ "$due" -eq 1 ] || return 0
   local name="${title:-this session}" age=""
   if [ -n "$start_day" ]; then
