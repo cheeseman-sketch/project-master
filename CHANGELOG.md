@@ -9,12 +9,13 @@ compactions (their sessions had come to compact much later) and the hook still t
 at 2.
 
 - New owner setting `handover_after_compactions=<N>|off` in `~/.claude/project-master.conf`, outside any repo.
-  Default 2, so nothing changes until you set it. `off` leaves only the end-of-working-day rule. A value that is
-  not a number or `off` means 2, and the hook says so.
+  Default 2, so nothing changes until you set it. `off` leaves only the end-of-working-day rule. A setting that
+  can't be read as a number or `off` means 2, and the hook says so.
 - New `skills/master/bin/handover-config` (`set <N>|off`, `show`, `get`) writes that one file and keeps its
   other lines.
 - New optional profile field `MASTER handover after compactions:`. It can only lower the owner's limit; a higher
   number, `0` or `off` is ignored, and the hook says so.
+- hook: reads files as bytes, so a byte that is not UTF-8 in a config or profile no longer drops a limit.
 - hook: both MASTER messages name the limit that applies. Worker restart limits are unchanged.
 - master: § When to hand over and § HANDOVER no longer fix the number at 2.
 

@@ -22,6 +22,10 @@
 # Pure bash + grep + date, so it runs on a stock macOS or Linux box. HANDOVER_CHECK_NOW (epoch seconds)
 # overrides the clock for tests.
 
+# Bytes, not characters: macOS awk and sed abort on a byte that is not UTF-8 under a UTF-8 locale, which would
+# silently drop a limit from a config or profile that has one.
+export LC_ALL=C
+
 # profile_number <profile> <field label> <default>: the first number after "<label>:" in the profile, 0 for
 # "off", else the default. Only digits are ever read from the profile; its text never reaches the output.
 profile_number() {
@@ -61,20 +65,21 @@ master_limit() {
   owner="$(bash "$BIN/handover-config" get 2>/dev/null)" || owner=""
   case "$owner" in
     off) LIMIT=0 ;;
-    invalid) NOTES=" Note: the owner setting is not a number or off in ~/.claude/project-master.conf, so 2 is used." ;;
     [1-9]|[1-9][0-9]|[1-9][0-9][0-9]) LIMIT="$owner" ;;
+    *) NOTES=" Note: the owner setting could not be read as a number or off (~/.claude/project-master.conf), so 2 is used." ;;
   esac
   load_profile "$1"
   p="$(profile_number "$PROFILE" 'MASTER handover after compactions' '')"
   [ -n "$PROFILE_TMP" ] && rm -f "$PROFILE_TMP"
   [ -n "$p" ] || return 0
   n="$(printf '%s' "$p" | sed 's/^0*//')"; n="${n:-0}"
-  [ "${#n}" -le 3 ] || n=1000
+  [ "${#n}" -le 3 ] || n=1000   # out of range (also keeps `[` from overflowing): never becomes the limit
   # Tighten only: a lower number applies; "off", 0 or a higher number would loosen the owner's limit.
-  if [ "$n" -gt 0 ] && { [ "$LIMIT" -eq 0 ] || [ "$n" -lt "$LIMIT" ]; }; then
+  if [ "$n" -gt 0 ] && [ "$n" -le 999 ] && { [ "$LIMIT" -eq 0 ] || [ "$n" -lt "$LIMIT" ]; }; then
     LIMIT="$n"
   elif [ "$n" -ne "$LIMIT" ]; then
-    [ "$n" -eq 0 ] && p=off
+    # Only a normalised number up to 999, or fixed text, reaches the output: never the profile's own digits.
+    p="$n"; [ "$n" -eq 0 ] && p=off; [ "$n" -le 999 ] || p="(an out-of-range number)"
     NOTES="$NOTES Note: the project profile's value $p was ignored (a project may only lower the owner's limit)."
   fi
 }

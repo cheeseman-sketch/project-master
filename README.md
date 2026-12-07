@@ -203,8 +203,8 @@ bash ~/.claude/plugins/marketplaces/project-master/skills/master/bin/handover-co
 ```
 
 That writes `handover_after_compactions=4` to `~/.claude/project-master.conf` and keeps the file's other lines.
-`off` leaves only the end-of-day rule. With no file or no line the limit is 2; a value that is not a number or
-`off` also means 2, and the hook says so. A project may set `MASTER handover after compactions:` in its profile
+`off` leaves only the end-of-day rule. With no file or no line the limit is 2; a setting that can't be read as a
+number or `off` also means 2, and the hook says so. A project may set `MASTER handover after compactions:` in its profile
 to hand over **sooner**; a higher value there (or `off`) is ignored, and the hook says so. A change applies from
 the next compaction or resume. Worker restart limits are separate.
 

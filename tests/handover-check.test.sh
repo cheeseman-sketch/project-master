@@ -16,6 +16,8 @@ ok()   { pass=$((pass + 1)); echo "ok   - $1"; }
 bad()  { fail=$((fail + 1)); echo "FAIL - $1"; echo "       expected: [$2]"; echo "       got:      [$3]"; }
 expect()   { if [ "$3" = "$2" ]; then ok "$1"; else bad "$1" "$2" "$3"; fi; }
 contains() { case "$3" in *"$2"*) ok "$1" ;; *) bad "$1" "*$2*" "$3" ;; esac; }
+json()     { if command -v jq >/dev/null; then if printf '%s' "$2" | jq -e .hookSpecificOutput.additionalContext >/dev/null 2>&1
+             then ok "$1"; else bad "$1" "valid JSON" "$2"; fi; else ok "$1 (no jq: skipped)"; fi; }
 lacks()    { case "$3" in *"$2"*) bad "$1" "no $2" "$3" ;; *) ok "$1" ;; esac; }
 
 START='2026-10-21T10:01:30.142Z'
@@ -54,8 +56,7 @@ out=$(run "$f")
 contains "MASTER by title, 2 compactions: fires"            '"additionalContext":"MASTER handover check: compaction 2' "$out"
 contains "  ...and says to tell the owner now"               'Tell the owner now and recommend a handover' "$out"
 contains "  ...and names the start date"                     'since 2026-10-21' "$out"
-echo "$out" | (command -v jq >/dev/null && jq -e .hookSpecificOutput.additionalContext >/dev/null || cat >/dev/null) \
-  && ok "  ...and prints valid JSON" || bad "  ...and prints valid JSON" "valid" "$out"
+json "  ...and prints valid JSON" "$out"
 
 f=$(mk master11 acme-MASTER line_first line_boundary line_boundary line_boundary line_boundary line_boundary \
   line_boundary line_boundary line_boundary line_boundary line_boundary line_boundary)
@@ -95,8 +96,7 @@ contains "  ...tells it to put RESTART DUE in its REPORT to its MASTER" 'In your
 contains "  ...and not to relaunch itself"                    'do not pause or relaunch yourself' "$out"
 lacks_out=$(printf '%s' "$out" | grep -c 'MASTER handover check' || true)
 expect   "  ...and is not the MASTER handover text"           0 "$lacks_out"
-echo "$out" | (command -v jq >/dev/null && jq -e .hookSpecificOutput.additionalContext >/dev/null || cat >/dev/null) \
-  && ok "  ...and prints valid JSON" || bad "  ...and prints valid JSON" "valid" "$out"
+json "  ...and prints valid JSON" "$out"
 
 f=$(mk w1 acme-share line_first line_worker_brief line_boundary line_after)
 expect   "worker, 1 compaction same day: silent"              "" "$(run "$f" resume)"
@@ -194,7 +194,7 @@ for badv in 'four' '' '-1' '4x' '4 # note' '99999999999999999999'; do
   conf "handover_after_compactions=$badv"
   out="$(master_at 2)"
   contains "malformed conf [$badv]: default 2, due"           'hand over after 2 compactions' "$out"
-  contains "  ...and says the setting was unreadable"         'owner setting is not a number or off' "$out"
+  contains "  ...and says the setting was unreadable"         'owner setting could not be read' "$out"
 done
 conf 'other=1'
 out="$(master_at 2)"
@@ -234,6 +234,32 @@ mprofile '- **MASTER handover after compactions:** 5'
 contains "profile 5 under conf off tightens: due at 5"        'hand over after 5 compactions' "$(master_at 5 "$SAME_DAY_NOW" "$M")"
 mprofile '- **MASTER handover after compactions:** off'
 lacks    "profile off under conf off: nothing to ignore"      'ignored' "$(master_at 5 "$SAME_DAY_NOW" "$M")"
+mprofile '- **MASTER handover after compactions:** 5000'
+out="$(master_at 5 "$SAME_DAY_NOW" "$M")"
+contains "profile 5000 under conf off: still off"             'turned the compaction limit off' "$out"
+contains "  ...and says an out-of-range number was ignored"   "value (an out-of-range number) was ignored" "$out"
+conf 'handover_after_compactions=4'
+mprofile "- **MASTER handover after compactions:** $(printf '%0200000d' 0 | tr 0 7)"
+out="$(master_at 4 "$SAME_DAY_NOW" "$M")"
+contains "a 200,000-digit profile value: ignored"             'an out-of-range number' "$out"
+[ "${#out}" -lt 1000 ] && ok "  ...and not echoed into the session" || bad "  ...and not echoed into the session" "<1000 bytes" "${#out}"
+mprofile "- **MASTER handover after compactions:** $(printf '%050d' 6)"
+contains "leading zeros are not echoed either"                "value 6 was ignored" "$(master_at 4 "$SAME_DAY_NOW" "$M")"
+# One byte that is not UTF-8 (an accented comment saved as Latin-1) must not drop a setting.
+u8() { LC_ALL=en_US.UTF-8 "$@"; }
+printf '# r\351glage\nhandover_after_compactions=4\n' > "$CONF"
+contains "non-UTF-8 byte in the conf: still reads 4"          'hand over after 4 compactions' "$(u8 master_at 4)"
+printf '# MASTER profile \227 notes\n- MASTER handover after compactions: 1\n' > "$M/.claude/master.md"
+contains "non-UTF-8 byte in the profile: still tightens to 1" 'hand over after 1 compaction ' "$(u8 master_at 1 "$SAME_DAY_NOW" "$M")"
+printf '\357\273\277handover_after_compactions=4\n' > "$CONF"
+contains "a conf saved with a byte-order mark: reads 4"       'hand over after 4 compactions' "$(master_at 4)"
+if [ "$(id -u)" -ne 0 ]; then
+  conf 'handover_after_compactions=4'; chmod 000 "$CONF"
+  out="$(master_at 2)"
+  contains "unreadable conf: default 2"                       'hand over after 2 compactions' "$out"
+  contains "  ...and says so"                                 'owner setting could not be read' "$out"
+  chmod 644 "$CONF"
+fi
 conf 'handover_after_compactions=4'
 cp "$HERE/../templates/master-profile.md" "$M/.claude/master.md"
 out="$(master_at 4 "$SAME_DAY_NOW" "$M")"
@@ -247,8 +273,7 @@ contains "  ...and says 4 was ignored"                        "project profile's
 mprofile '- **Worker restart after compactions:** 1'
 contains "the worker limit does not change MASTER's"          'hand over after 2 compactions' "$(master_at 2 "$SAME_DAY_NOW" "$M")"
 conf 'handover_after_compactions=4'
-echo "$(master_at 4 "$SAME_DAY_NOW" "$M")" | (command -v jq >/dev/null && jq -e .hookSpecificOutput.additionalContext >/dev/null || cat >/dev/null) \
-  && ok "owner setting: still valid JSON" || bad "owner setting: still valid JSON" "valid" "-"
+json "owner setting: still valid JSON" "$(master_at 4 "$SAME_DAY_NOW" "$M")"
 conf 'handover_after_compactions=9'
 contains "the owner's MASTER setting does not change workers" 'restart after 2 compactions' "$(run "$(mk wconf acme-share line_first line_worker_brief line_boundary line_boundary)")"
 rm -f "$CONF"
@@ -280,8 +305,33 @@ done
 expect   "  ...and the file is untouched"                     "$(printf 'other=1\nhandover_after_compactions=5')" "$(cat "$CONF")"
 hc set >/dev/null; expect "set with no value: exit 2"         "2" "$?"
 hc bogus >/dev/null; expect "unknown subcommand: exit 2"      "2" "$?"
+printf 'handover_after_compactions=4\n' > "$CONF"
+out="$( (trap '' XFSZ; ulimit -f 0; bash "$SET" set 7) 2>&1 )"; rc=$?
+expect   "a failed write (disk full) exits non-zero"          "1" "$rc"
+lacks    "  ...does not claim it saved"                       'saved' "$out"
+expect   "  ...and leaves the old setting"                    "handover_after_compactions=4" "$(cat "$CONF")"
+expect   "  ...with no leftover file"                         "./.claude/project-master.conf" "$(cd "$HOME" && find . -type f)"
+# A write that dies halfway (a `cat` that writes some bytes, then fails) must not touch the real file.
+mkdir -p "$T/shim"; printf '#!/bin/sh\nprintf half\nexit 1\n' > "$T/shim/cat"; chmod 755 "$T/shim/cat"
+halfway() { PATH="$T/shim:$PATH" bash "$SET" set 7 2>&1; }
+printf 'other=1\nhandover_after_compactions=4\n' > "$CONF"; before="$(cat "$CONF")"
+out="$(halfway)"; rc=$?
+expect   "a write that dies halfway exits non-zero"           "1" "$rc"
+expect   "  ...and the old file is whole"                     "$before" "$(cat "$CONF")"
+expect   "  ...with no leftover file"                         "./.claude/project-master.conf" "$(cd "$HOME" && find . -type f)"
+printf '%s\n' "$before" > "$T/real.conf"; rm -f "$CONF"; ln -s "$T/real.conf" "$CONF"
+halfway >/dev/null
+expect   "  ...the same through a symlink"                    "$before" "$(cat "$T/real.conf")"
+rm -f "$CONF"; ln -s ../../real2.conf "$CONF"; printf 'other=2\n' > "$T/real2.conf"; hc set 8 >/dev/null
+expect   "a relative symlink is followed"                     "$(printf 'other=2\nhandover_after_compactions=8')" "$(cat "$T/real2.conf")"
+rm -f "$CONF"; printf '# r\351glage\nhandover_after_compactions=4\n' > "$CONF"
+contains "show with a non-UTF-8 byte: reads 4"                'after 4 compactions' "$(LC_ALL=en_US.UTF-8 hc show)"
+LC_ALL=en_US.UTF-8 bash "$SET" set 9 >/dev/null 2>&1; expect "  ...and set works" "9" "$(hc get)"
+if [ "$(id -u)" -ne 0 ]; then
+  chmod 000 "$CONF"; contains "show on an unreadable file does not say nothing is set" 'could not be read' "$(hc show)"; chmod 644 "$CONF"
+fi
 printf 'handover_after_compactions=lots\n' > "$CONF"
-contains "show with a bad value says 2 is used"               'not a number or off' "$(hc show)"
+contains "show with a bad value says 2 is used"               'could not be read' "$(hc show)"
 printf 'other=1\n' > "$T/real.conf"; rm -f "$CONF"; ln -s "$T/real.conf" "$CONF"
 hc set 6 >/dev/null
 [ -L "$CONF" ] && ok "a symlinked conf stays a symlink" || bad "a symlinked conf stays a symlink" "link" "file"
