@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# handover-config: the OWNER's MASTER handover limit, for every project on this machine. It lives outside any
+# repo, in ~/.claude/project-master.conf (one key=value per line), so nothing committed can raise it. A project
+# profile can only lower it ("MASTER handover after compactions:"). Part of the project-master plugin; the
+# handover hook reads the setting with `get`. Runs on bash 3.2.
+#
+#   handover-config set <N>|off   N = 1-999 compactions; off = only the end-of-working-day rule. Writes that
+#                                 one file, keeping its other lines.
+#   handover-config show          The setting in words, and where it came from.
+#   handover-config get           Just the value: a number, "off", or "invalid" (the hook then uses 2).
+set -uo pipefail
+
+CONF="${HOME}/.claude/project-master.conf"
+KEY=handover_after_compactions
+DEFAULT=2
+
+die() { echo "handover-config: $*" >&2; exit 1; }
+usage() { sed -n '/^#   handover-config/,/^set /p' "$0" | sed '$d' >&2; exit 2; }
+has_key() { [ -f "$CONF" ] && grep -qE "^[[:space:]]*${KEY}[[:space:]]*=" "$CONF" 2>/dev/null; }
+
+value() { # the last line with the key wins; no file or no key = the default
+  [ -f "$CONF" ] && [ -r "$CONF" ] || { echo "$DEFAULT"; return 0; }
+  awk -v key="$KEY" -v def="$DEFAULT" '
+    { sub(/\r$/, "") }
+    $0 ~ "^[ \t]*" key "[ \t]*=" { v = $0; sub(/^[^=]*=/, "", v); gsub(/^[ \t]+|[ \t]+$/, "", v); found = 1 }
+    END {
+      if (!found) print def
+      else if (tolower(v) == "off" || v ~ /^0+$/) print "off"
+      else if (v ~ /^[0-9]+$/ && length(v) <= 3) print v + 0
+      else print "invalid"
+    }' "$CONF"
+}
+
+cmd_set() {
+  local v="${1:-}"
+  [ $# -eq 1 ] || usage
+  [[ "$v" == off || "$v" =~ ^[1-9][0-9]{0,2}$ ]] || { echo "handover-config: '$v' is not a number from 1 to 999, or off" >&2; exit 2; }
+  if [ -e "$CONF" ]; then [ -f "$CONF" ] && [ -r "$CONF" ] || die "cannot read $CONF; left as it is"; fi
+  tmp="$(mktemp "${TMPDIR:-/tmp}/handover-config.XXXXXX")" || die "cannot make a temporary file"
+  trap 'rm -f "${tmp:-}"' EXIT   # not local: the trap runs after this function has returned
+  if [ -f "$CONF" ]; then
+    awk -v key="$KEY" '$0 !~ "^[ \t]*" key "[ \t]*=" { print }' "$CONF" > "$tmp" || die "cannot read $CONF; left as it is"
+  fi
+  printf '%s=%s\n' "$KEY" "$v" >> "$tmp"
+  # Written through, not moved into place, so a symlinked conf stays a symlink.
+  mkdir -p "$(dirname "$CONF")" && cat "$tmp" > "$CONF" || die "cannot write $CONF"
+  echo "saved $KEY=$v to $CONF"
+}
+
+cmd_show() {
+  local v from="default: nothing set in $CONF"
+  v="$(value)"
+  has_key && from="from $CONF"
+  case "$v" in
+    invalid) echo "MASTER handover: $CONF sets $KEY to something that is not a number or off, so $DEFAULT compactions is used. Fix it with: handover-config set <N>|off" ;;
+    off) echo "MASTER handover: compaction limit off ($from); only the end-of-day rule applies." ;;
+    *) local unit=compactions; [ "$v" = 1 ] && unit=compaction
+       echo "MASTER handover: after $v $unit ($from) or at the end of each working day, whichever comes first." ;;
+  esac
+}
+
+cmd="${1:-}"; shift || true
+case "$cmd" in
+  set) cmd_set "$@" ;;
+  show) cmd_show ;;
+  get) value ;;
+  *) usage ;;
+esac

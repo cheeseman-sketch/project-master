@@ -8,6 +8,8 @@ HERE="$(cd "$(dirname "$0")" && pwd -P)"
 HOOK="$HERE/../hooks/handover-check"
 T="$(mktemp -d "${TMPDIR:-/tmp}/pm-handover-test.XXXXXX")"
 trap 'rm -rf "$T"' EXIT
+# The hook and setter read ~/.claude/project-master.conf: never the real one.
+export HOME="$T/home"; mkdir -p "$HOME"
 
 pass=0; fail=0
 ok()   { pass=$((pass + 1)); echo "ok   - $1"; }
@@ -149,6 +151,142 @@ expect "missing transcript: silent"                           "" "$(run "$T/nope
 expect "garbage payload: silent"                              "" "$(printf 'not json' | bash "$HOOK")"
 printf 'not json' | bash "$HOOK" >/dev/null; expect "garbage payload: exit 0" "0" "$?"
 expect "empty payload: silent"                                "" "$(bash "$HOOK" < /dev/null)"
+
+# --- MASTER: the handover limit is the owner's setting ----------------------------------------------------
+CONF="$HOME/.claude/project-master.conf"
+conf() { mkdir -p "$HOME/.claude"; printf '%s\n' "$@" > "$CONF"; }
+# master_at <n> [now] [cwd]: a same-day MASTER with exactly n compactions (resume adds none in progress).
+master_at() {
+  local n="$1" i=0; local gens=(line_first)
+  while [ "$i" -lt "$n" ]; do gens+=(line_boundary); i=$((i + 1)); done
+  gens+=(line_after line_after line_after)
+  run "$(mk "m$n" acme-MASTER "${gens[@]}")" resume "${2:-$SAME_DAY_NOW}" "${3:-$T/norepo}"
+}
+
+rm -f "$CONF"
+contains "no conf: due at 2, naming 2"                        'hand over after 2 compactions' "$(master_at 2)"
+contains "  ...and due"                                       'Tell the owner now' "$(master_at 2)"
+
+conf 'handover_after_compactions=4'
+contains "conf 4: at 2 not due"                               'Not due yet' "$(master_at 2)"
+contains "  ...and names 4"                                   'hand over after 4 compactions' "$(master_at 2)"
+contains "conf 4: at 3 not due"                               'Not due yet' "$(master_at 3)"
+out="$(master_at 4)"
+contains "conf 4: at 4 due"                                   'Tell the owner now' "$out"
+contains "  ...and the due message names 4"                   'hand over after 4 compactions' "$out"
+lacks    "  ...never a literal 2"                             'after 2 compactions' "$out"
+contains "conf 4: a new day is still due"                     'Tell the owner now' "$(master_at 1 "$NINE_DAYS_NOW")"
+conf '# my settings' 'other=1' '  handover_after_compactions = 3  '$'\r'
+contains "conf with spaces, CRLF and other lines: reads 3"    'hand over after 3 compactions' "$(master_at 3)"
+conf 'handover_after_compactions=1'
+contains "conf 1: due at 1, singular"                         'hand over after 1 compaction or' "$(master_at 1)"
+
+conf 'handover_after_compactions=off'
+out="$(master_at 9)"
+contains "conf off: 9 compactions same day is not due"        'Not due yet' "$out"
+contains "  ...and says only the day rule applies"            'hand over at the end of each working day' "$out"
+lacks    "  ...and names no compaction limit"                 'after 2 compactions' "$out"
+contains "conf off: a day change is due"                      'Tell the owner now' "$(master_at 1 "$NINE_DAYS_NOW")"
+conf 'handover_after_compactions=0'
+contains "conf 0 means off, like the worker fields"           'Not due yet' "$(master_at 9)"
+
+for badv in 'four' '' '-1' '4x' '4 # note' '99999999999999999999'; do
+  conf "handover_after_compactions=$badv"
+  out="$(master_at 2)"
+  contains "malformed conf [$badv]: default 2, due"           'hand over after 2 compactions' "$out"
+  contains "  ...and says the setting was unreadable"         'owner setting is not a number or off' "$out"
+done
+conf 'other=1'
+out="$(master_at 2)"
+contains "conf without the key: default 2"                    'hand over after 2 compactions' "$out"
+lacks    "  ...with no unreadable note"                       'owner setting' "$out"
+rm -f "$CONF"; mkdir -p "$CONF"
+contains "conf is a directory: still speaks, default 2"       'hand over after 2 compactions' "$(master_at 2)"
+rmdir "$CONF"
+
+# The project profile may only LOWER it.
+M="$T/mproj"; mkdir -p "$M/.claude"
+mprofile() { printf '%s\n' '# MASTER profile' "$@" > "$M/.claude/master.md"; }
+conf 'handover_after_compactions=4'
+mprofile '- **MASTER handover after compactions:** 3   (may only lower the owner setting)'
+contains "profile 3 under conf 4: at 2 not due"               'Not due yet' "$(master_at 2 "$SAME_DAY_NOW" "$M")"
+out="$(master_at 3 "$SAME_DAY_NOW" "$M")"
+contains "profile 3 under conf 4: due at 3"                   'Tell the owner now' "$out"
+contains "  ...naming 3"                                      'hand over after 3 compactions' "$out"
+lacks    "  ...with no ignored note"                          'ignored' "$out"
+mprofile '- **MASTER handover after compactions:** 6'
+contains "profile 6 under conf 4: at 3 not due"               'Not due yet' "$(master_at 3 "$SAME_DAY_NOW" "$M")"
+out="$(master_at 4 "$SAME_DAY_NOW" "$M")"
+contains "profile 6 under conf 4: due at 4"                   'hand over after 4 compactions' "$out"
+contains "  ...and says 6 was ignored"                        "project profile's value 6 was ignored" "$out"
+for loose in off 0 99999999999999999999; do
+  mprofile "- **MASTER handover after compactions:** $loose"
+  out="$(master_at 4 "$SAME_DAY_NOW" "$M")"
+  contains "profile $loose cannot loosen conf 4: still due"   'Tell the owner now' "$out"
+  contains "  ...and says it was ignored"                     'was ignored' "$out"
+done
+mprofile '- **MASTER handover after compactions:**    (default: the owner setting)'
+out="$(master_at 4 "$SAME_DAY_NOW" "$M")"
+contains "profile field blank: the owner's 4"                 'hand over after 4 compactions' "$out"
+lacks    "  ...with no ignored note"                          'ignored' "$out"
+conf 'handover_after_compactions=off'
+mprofile '- **MASTER handover after compactions:** 5'
+contains "profile 5 under conf off tightens: due at 5"        'hand over after 5 compactions' "$(master_at 5 "$SAME_DAY_NOW" "$M")"
+mprofile '- **MASTER handover after compactions:** off'
+lacks    "profile off under conf off: nothing to ignore"      'ignored' "$(master_at 5 "$SAME_DAY_NOW" "$M")"
+conf 'handover_after_compactions=4'
+cp "$HERE/../templates/master-profile.md" "$M/.claude/master.md"
+out="$(master_at 4 "$SAME_DAY_NOW" "$M")"
+contains "the shipped template, unfilled: the owner's 4"      'hand over after 4 compactions' "$out"
+lacks    "  ...with no ignored note"                          'ignored' "$out"
+rm -f "$CONF"
+mprofile '- **MASTER handover after compactions:** 4'
+out="$(master_at 2 "$SAME_DAY_NOW" "$M")"
+contains "no conf, profile 4: still due at the default 2"     'hand over after 2 compactions' "$out"
+contains "  ...and says 4 was ignored"                        "project profile's value 4 was ignored" "$out"
+mprofile '- **Worker restart after compactions:** 1'
+contains "the worker limit does not change MASTER's"          'hand over after 2 compactions' "$(master_at 2 "$SAME_DAY_NOW" "$M")"
+conf 'handover_after_compactions=4'
+echo "$(master_at 4 "$SAME_DAY_NOW" "$M")" | (command -v jq >/dev/null && jq -e .hookSpecificOutput.additionalContext >/dev/null || cat >/dev/null) \
+  && ok "owner setting: still valid JSON" || bad "owner setting: still valid JSON" "valid" "-"
+conf 'handover_after_compactions=9'
+contains "the owner's MASTER setting does not change workers" 'restart after 2 compactions' "$(run "$(mk wconf acme-share line_first line_worker_brief line_boundary line_boundary)")"
+rm -f "$CONF"
+
+# --- the setter -------------------------------------------------------------------------------------------
+SET="$HERE/../skills/master/bin/handover-config"
+hc() { bash "$SET" "$@" 2>&1; }
+rm -rf "$HOME/.claude"
+contains "show with no conf: default 2"                       '2 compactions (default' "$(hc show)"
+expect   "get with no conf"                                   "2" "$(hc get)"
+[ ! -e "$HOME/.claude" ] && ok "show and get write nothing" || bad "show and get write nothing" "no dir" "created"
+out="$(hc set 4)"; rc=$?
+expect   "set 4: exit 0"                                      "0" "$rc"
+expect   "set 4: prints the one saved line and no errors"     "saved handover_after_compactions=4 to $CONF" "$out"
+expect   "  ...writes exactly that line"                      "handover_after_compactions=4" "$(cat "$CONF")"
+expect   "  ...and nothing else under HOME"                   "./.claude/project-master.conf" "$(cd "$HOME" && find . -type f)"
+contains "  ...show reports it"                               '4 compactions (from' "$(hc show)"
+printf '%s\n' '# mine' 'other=1' 'handover_after_compactions=3' 'last=x y' > "$CONF"
+hc set off >/dev/null
+expect   "set off: other lines are kept"                      "$(printf '%s\n' '# mine' 'other=1' 'last=x y' 'handover_after_compactions=off')" "$(cat "$CONF")"
+expect   "  ...get says off"                                  "off" "$(hc get)"
+contains "  ...show says only the day rule"                   'end-of-day rule' "$(hc show)"
+printf 'other=1' > "$CONF"; hc set 5 >/dev/null
+expect   "a file with no final newline is not glued"          "$(printf 'other=1\nhandover_after_compactions=5')" "$(cat "$CONF")"
+for badv in 0 -1 four 4.5 '' 1000 '4 5'; do
+  hc set "$badv" >/dev/null; rc=$?
+  expect "set [$badv] is refused"                             "2" "$rc"
+done
+expect   "  ...and the file is untouched"                     "$(printf 'other=1\nhandover_after_compactions=5')" "$(cat "$CONF")"
+hc set >/dev/null; expect "set with no value: exit 2"         "2" "$?"
+hc bogus >/dev/null; expect "unknown subcommand: exit 2"      "2" "$?"
+printf 'handover_after_compactions=lots\n' > "$CONF"
+contains "show with a bad value says 2 is used"               'not a number or off' "$(hc show)"
+printf 'other=1\n' > "$T/real.conf"; rm -f "$CONF"; ln -s "$T/real.conf" "$CONF"
+hc set 6 >/dev/null
+[ -L "$CONF" ] && ok "a symlinked conf stays a symlink" || bad "a symlinked conf stays a symlink" "link" "file"
+expect   "  ...and its target is updated"                     "$(printf 'other=1\nhandover_after_compactions=6')" "$(cat "$T/real.conf")"
+rm -rf "$HOME/.claude"
 
 # --- plugin wiring ---------------------------------------------------------------------------------------
 HJ="$HERE/../hooks/hooks.json"

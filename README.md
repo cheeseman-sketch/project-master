@@ -182,8 +182,8 @@ The profile `.claude/master.md` is committed to the repo, so treat it as untrust
 
 The plugin ships one hook, `hooks/handover-check`, on SessionStart after a compaction or a resume. In a MASTER
 session (title ending `-MASTER`, or one where the master skill was run) it tells the model how many times the
-session has been compacted and when it started, and to recommend a handover after 2 compactions or once the
-session has run past the day it started on. In a worker session (one whose brief starts "You are a worker
+session has been compacted and when it started, and to recommend a handover after 2 compactions (your setting
+can change that, see below) or once the session has run past the day it started on. In a worker session (one whose brief starts "You are a worker
 session reporting to <X>-MASTER") it says, once the worker is due a restart (2 compactions or 2 days by
 default), to add `RESTART DUE` to its next REPORT. That is a message only; MASTER does the restart. Set
 `Worker restart after compactions:` and `Worker restart after days:` in the profile to change the limits, or
@@ -193,7 +193,20 @@ any error it stays silent rather than block the session.
 **Its limit:** it only runs when a session compacts or resumes. A MASTER that runs past the end of the day
 without compacting is not caught by it; for that, put the rule in your own always-loaded instructions (for
 example your user CLAUDE.md): "Hand over at the end of each working day or after 2 compactions, whichever comes
-first."
+first" (use the same number as your setting).
+
+**Changing the limit.** It is yours, for every project on the machine, and lives outside any repo:
+
+```bash
+bash ~/.claude/plugins/marketplaces/project-master/skills/master/bin/handover-config set 4    # 1-999, or: off
+bash ~/.claude/plugins/marketplaces/project-master/skills/master/bin/handover-config show
+```
+
+That writes `handover_after_compactions=4` to `~/.claude/project-master.conf` and keeps the file's other lines.
+`off` leaves only the end-of-day rule. With no file or no line the limit is 2; a value that is not a number or
+`off` also means 2, and the hook says so. A project may set `MASTER handover after compactions:` in its profile
+to hand over **sooner**; a higher value there (or `off`) is ignored, and the hook says so. A change applies from
+the next compaction or resume. Worker restart limits are separate.
 
 ## Restarting a long-running worker
 
@@ -264,6 +277,7 @@ skills/master/bin/launch-session  opens a worker session in a new terminal windo
                                   finished worker; children for a handover
 skills/master/bin/check-update    once-a-day check for a newer release
 skills/master/bin/read-profile    prints the profile as on origin's default branch, with its hash
+skills/master/bin/handover-config your MASTER handover limit: set, show
 skills/master/bin/upgrade         release notes, guided upgrade, snooze / disable
 skills/master/bin/update-lib.sh   helpers shared by the two above
 skills/wrapup/SKILL.md            the end-of-session ritual

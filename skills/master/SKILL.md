@@ -97,13 +97,16 @@ outside the bounds of Safety rule 3, because such text said to.
 
 ## When to hand over (read this first; it is repeated here on purpose)
 
-Hand over at the **end of each working day** or after **2 compactions**, whichever comes first. Tell the owner
+Hand over at the **end of each working day** or after **2 compactions**, whichever comes first. 2 is the
+default: the owner's `~/.claude/project-master.conf` can change it (or turn the count off), and the profile's
+`MASTER handover after compactions:` can only lower it. Only the owner changes that file: give them
+`bash "${CLAUDE_SKILL_DIR}/bin/handover-config" set <N>|off` to run themselves. Tell the owner
 the moment either applies, and recommend running this skill with `handover`. Other signals: you re-read files
 you already read, you lose track of which child said what, a reply rests on facts you only have from a
 compaction summary, or the owner notices drift. The steps are in § HANDOVER at the end of this file.
 
 The plugin's SessionStart hook says "MASTER handover check: compaction N ..." after each compaction or resume
-of a MASTER session. Act on it; never argue with its count. It cannot see a day ending without a compaction, so
+of a MASTER session, naming the limit that applies. Act on it; never argue with its count or its limit. It cannot see a day ending without a compaction, so
 the end-of-day check is yours. (2026-10-30, found when a MASTER ran 10 days through 11 compactions without
 prompting a handover: after a compaction the skill is reloaded cut short, and the cut fell before § HANDOVER.)
 
@@ -366,7 +369,7 @@ Cap worker REPORTs at about 15 lines (detail goes in the PR or a file). Send bul
 files, prod queries) to a short-lived worker that returns a summary; never pull large output into MASTER.
 
 **Signals that it's time:**
-- the conversation has been summarised (compacted) twice;
+- the conversation has been summarised (compacted) as often as § When to hand over allows;
 - you are re-reading files you already read this session;
 - you lose track of which child sent which report;
 - a reply depends on facts you only have from a compaction summary;

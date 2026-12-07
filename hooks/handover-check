@@ -7,6 +7,11 @@
 # model: it counts the transcript's compaction boundaries and the session's age, and speaks up only when
 # the session is a MASTER (title ends "-MASTER", or the master skill was invoked in it).
 #
+# MASTER is due after N compactions or at the end of the day it started on. N is the OWNER's setting,
+# handover_after_compactions in ~/.claude/project-master.conf (skills/master/bin/handover-config; default 2,
+# "off" = the day rule only). The project's .claude/master.md may only LOWER it, with
+# "MASTER handover after compactions:"; anything higher is ignored, and the message says so.
+#
 # A worker (its first message is the brief header "You are a worker session reporting to <X>-MASTER") is
 # told, once it is due, to put "RESTART DUE" in its next REPORT to <X>-MASTER. It is text only: the hook
 # never restarts anything. Due = 2 compactions or 2 days by default; the project's .claude/master.md can set
@@ -31,28 +36,58 @@ profile_number() {
   if [ -n "$v" ]; then echo "$v"; else echo "$3"; fi
 }
 
-worker_message() { # worker_message <payload> <count> <days> <start_day> <title> <master> <source>
-  local payload="$1" count="$2" days="$3" start_day="$4" title="$5" master="$6" source="$7"
-  local cwd root profile max_c max_d due=0 why=""
-  cwd="$(printf '%s' "$payload" | grep -o '"cwd"[[:space:]]*:[[:space:]]*"[^"]*"' | head -n 1 \
+# load_profile <payload>: sets PROFILE to the project's profile file, and PROFILE_TMP to a temp copy to remove.
+# Read as committed on origin's default branch (last-known ref, no fetch: a hook never waits on the network),
+# falling back to the working tree only when that has nothing. A stale checkout must not set the limits.
+load_profile() {
+  local cwd root rp
+  cwd="$(printf '%s' "$1" | grep -o '"cwd"[[:space:]]*:[[:space:]]*"[^"]*"' | head -n 1 \
     | sed 's/^"cwd"[[:space:]]*:[[:space:]]*"//; s/"$//')"
   root=""
   [ -n "$cwd" ] && [ -d "$cwd" ] && root="$(git -C "$cwd" rev-parse --show-toplevel 2>/dev/null)"
   [ -n "$root" ] || root="$cwd"
-  profile="$root/.claude/master.md"
-  # Read it as committed on origin's default branch (last-known ref, no fetch: a hook never waits on the network),
-  # falling back to the working tree only when that has nothing. A stale checkout must not set the limits.
-  local rp tmp
-  rp="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd -P)/../skills/master/bin/read-profile"
-  if [ -n "$root" ] && [ -d "$root" ] && [ -f "$rp" ] && tmp="$(mktemp "${TMPDIR:-/tmp}/pm-profile.XXXXXX" 2>/dev/null)"; then
-    bash "$rp" --repo "$root" --no-fetch 2>/dev/null | sed '1,/^--- \.claude\/master\.md ---$/d' > "$tmp" 2>/dev/null || true
-    if [ -s "$tmp" ]; then profile="$tmp"; else rm -f "$tmp"; tmp=""; fi
+  PROFILE="$root/.claude/master.md"; PROFILE_TMP=""
+  rp="$BIN/read-profile"
+  if [ -n "$root" ] && [ -d "$root" ] && [ -f "$rp" ] && PROFILE_TMP="$(mktemp "${TMPDIR:-/tmp}/pm-profile.XXXXXX" 2>/dev/null)"; then
+    bash "$rp" --repo "$root" --no-fetch 2>/dev/null | sed '1,/^--- \.claude\/master\.md ---$/d' > "$PROFILE_TMP" 2>/dev/null || true
+    if [ -s "$PROFILE_TMP" ]; then PROFILE="$PROFILE_TMP"; else rm -f "$PROFILE_TMP"; PROFILE_TMP=""; fi
   fi
-  max_c="$(profile_number "$profile" 'Worker restart after compactions' 2)"
-  max_d="$(profile_number "$profile" 'Worker restart after days' 2)"
+}
+
+# master_limit <payload>: sets LIMIT (compactions before a MASTER handover; 0 = no compaction limit) and NOTES.
+master_limit() {
+  local owner p n
+  LIMIT=2; NOTES=""
+  owner="$(bash "$BIN/handover-config" get 2>/dev/null)" || owner=""
+  case "$owner" in
+    off) LIMIT=0 ;;
+    invalid) NOTES=" Note: the owner setting is not a number or off in ~/.claude/project-master.conf, so 2 is used." ;;
+    [1-9]|[1-9][0-9]|[1-9][0-9][0-9]) LIMIT="$owner" ;;
+  esac
+  load_profile "$1"
+  p="$(profile_number "$PROFILE" 'MASTER handover after compactions' '')"
+  [ -n "$PROFILE_TMP" ] && rm -f "$PROFILE_TMP"
+  [ -n "$p" ] || return 0
+  n="$(printf '%s' "$p" | sed 's/^0*//')"; n="${n:-0}"
+  [ "${#n}" -le 3 ] || n=1000
+  # Tighten only: a lower number applies; "off", 0 or a higher number would loosen the owner's limit.
+  if [ "$n" -gt 0 ] && { [ "$LIMIT" -eq 0 ] || [ "$n" -lt "$LIMIT" ]; }; then
+    LIMIT="$n"
+  elif [ "$n" -ne "$LIMIT" ]; then
+    [ "$n" -eq 0 ] && p=off
+    NOTES="$NOTES Note: the project profile's value $p was ignored (a project may only lower the owner's limit)."
+  fi
+}
+
+worker_message() { # worker_message <payload> <count> <days> <start_day> <title> <master> <source>
+  local payload="$1" count="$2" days="$3" start_day="$4" title="$5" master="$6" source="$7"
+  local max_c max_d due=0 why=""
+  load_profile "$payload"
+  max_c="$(profile_number "$PROFILE" 'Worker restart after compactions' 2)"
+  max_d="$(profile_number "$PROFILE" 'Worker restart after days' 2)"
   [ "$max_c" -gt 0 ] && [ "$count" -ge "$max_c" ] && { due=1; why="$max_c compactions"; }
   [ "$max_d" -gt 0 ] && [ -n "$start_day" ] && [ "$days" -ge "$max_d" ] && { due=1; why="${why:+$why or }$max_d days"; }
-  [ -n "${tmp:-}" ] && rm -f "$tmp"
+  [ -n "$PROFILE_TMP" ] && rm -f "$PROFILE_TMP"
   [ "$due" -eq 1 ] || return 0
   local name="${title:-this session}" age=""
   if [ -n "$start_day" ]; then
@@ -132,8 +167,15 @@ main() {
     return 0
   fi
 
+  master_limit "$payload"
+  local rule="at the end of each working day (the owner has turned the compaction limit off)" which="it applies"
+  if [ "$LIMIT" -gt 0 ]; then
+    local unit=compactions; [ "$LIMIT" -eq 1 ] && unit=compaction
+    rule="after $LIMIT $unit or at the end of each working day, whichever comes first"; which="either applies"
+  fi
+
   due=0
-  [ "$count" -ge 2 ] && due=1
+  [ "$LIMIT" -gt 0 ] && [ "$count" -ge "$LIMIT" ] && due=1
   [ -n "$start_day" ] && [ -n "$today" ] && [ "$start_day" != "$today" ] && due=1
 
   local age=""
@@ -142,16 +184,18 @@ main() {
   fi
 
   if [ "$due" -eq 1 ]; then
-    msg="MASTER handover check: compaction $count${age:+, session $age}. project-master § HANDOVER says hand over after 2 compactions or at the end of each working day, whichever comes first. Tell the owner now and recommend a handover (run the master skill with handover)."
+    msg="MASTER handover check: compaction $count${age:+, session $age}. project-master § HANDOVER says hand over $rule. Tell the owner now and recommend a handover (run the master skill with handover)."
   elif [ "$count" -ge 1 ]; then
-    msg="MASTER handover check: compaction $count${age:+, session $age}. project-master § HANDOVER: hand over after 2 compactions or at the end of each working day, whichever comes first. Not due yet; tell the owner the moment either applies."
+    msg="MASTER handover check: compaction $count${age:+, session $age}. project-master § HANDOVER: hand over $rule. Not due yet; tell the owner the moment $which."
   else
     return 0
   fi
+  msg="$msg$NOTES"
   [ "$source" = "resume" ] && msg="$msg (Session resumed.)"
 
   printf '{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"%s"}}\n' "$msg"
 }
 
+BIN="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd -P)/../skills/master/bin"
 main 2>/dev/null || true
 exit 0
