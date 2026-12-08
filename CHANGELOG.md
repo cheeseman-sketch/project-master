@@ -2,6 +2,23 @@
 
 All notable changes to this plugin are recorded here. Versions follow `version` in `.claude-plugin/plugin.json`.
 
+## 0.3.2 — 2026-12-07
+
+The MASTER handover limit is now the owner's setting, not a fixed 2. Found when an owner's own rule said 4
+compactions (their sessions had come to compact much later) and the hook still told every MASTER to hand over
+at 2.
+
+- New owner setting `handover_after_compactions=<N>|off` in `~/.claude/project-master.conf`, outside any repo.
+  Default 2, so nothing changes until you set it. `off` leaves only the end-of-working-day rule. A setting that
+  can't be read as a number or `off` means 2, and the hook says so.
+- New `skills/master/bin/handover-config` (`set <N>|off`, `show`, `get`) writes that one file and keeps its
+  other lines.
+- New optional profile field `MASTER handover after compactions:`. It can only lower the owner's limit; a higher
+  number, `0` or `off` is ignored, and the hook says so.
+- hook: reads files as bytes, so a byte that is not UTF-8 in a config or profile no longer drops a limit.
+- hook: both MASTER messages name the limit that applies. Worker restart limits are unchanged.
+- master: § When to hand over and § HANDOVER no longer fix the number at 2.
+
 ## 0.3.1 — 2026-11-30
 
 MASTER can close a finished worker's window itself. Found by a conflict between a project profile's standing

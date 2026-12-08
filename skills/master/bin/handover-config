@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+# handover-config: the OWNER's MASTER handover limit, for every project on this machine. It lives outside any
+# repo, in ~/.claude/project-master.conf (one key=value per line), so nothing committed can raise it. A project
+# profile can only lower it ("MASTER handover after compactions:"). Part of the project-master plugin; the
+# handover hook reads the setting with `get`. Runs on bash 3.2.
+#
+#   handover-config set <N>|off   N = 1-999 compactions; off = only the end-of-working-day rule. Writes that
+#                                 one file, keeping its other lines.
+#   handover-config show          The setting in words, and where it came from.
+#   handover-config get           Just the value: a number, "off", or "invalid" (the hook then uses 2).
+set -uo pipefail
+export LC_ALL=C   # bytes, not characters: macOS awk aborts on a byte that is not UTF-8
+
+CONF="${HOME}/.claude/project-master.conf"
+KEY=handover_after_compactions
+DEFAULT=2
+
+die() { echo "handover-config: $*" >&2; exit 1; }
+usage() { sed -n '/^#   handover-config/,/^set /p' "$0" | sed '$d' >&2; exit 2; }
+# value [<what to print when nothing is set>]: the last line with the key wins.
+value() {
+  local def="${1:-$DEFAULT}"
+  [ -e "$CONF" ] || { echo "$def"; return 0; }
+  [ -f "$CONF" ] && [ -r "$CONF" ] || { echo invalid; return 0; }
+  awk -v key="$KEY" -v def="$def" '
+    NR == 1 { sub(/^\357\273\277/, "") }   # a byte-order mark some editors add
+    { sub(/\r$/, "") }
+    $0 ~ "^[ \t]*" key "[ \t]*=" { v = $0; sub(/^[^=]*=/, "", v); gsub(/^[ \t]+|[ \t]+$/, "", v); found = 1 }
+    END {
+      if (!found) print def
+      else if (tolower(v) == "off" || v ~ /^0+$/) print "off"
+      else if (v ~ /^[0-9]+$/ && length(v) <= 3) print v + 0
+      else print "invalid"
+    }' "$CONF"
+}
+
+cmd_set() {
+  local v="${1:-}"
+  [ $# -eq 1 ] || usage
+  [[ "$v" == off || "$v" =~ ^[1-9][0-9]{0,2}$ ]] || { echo "handover-config: '$v' is not a number from 1 to 999, or off" >&2; exit 2; }
+  if [ -e "$CONF" ]; then [ -f "$CONF" ] && [ -r "$CONF" ] || die "cannot read $CONF; left as it is"; fi
+  tmp="$(mktemp "${TMPDIR:-/tmp}/handover-config.XXXXXX")" || die "cannot make a temporary file"
+  trap 'rm -f "${tmp:-}" "${staged:-}"' EXIT   # not local: the trap runs after this function has returned
+  if [ -f "$CONF" ]; then
+    awk -v key="$KEY" 'NR == 1 { sub(/^\357\273\277/, "") } $0 !~ "^[ \t]*" key "[ \t]*=" { print }' "$CONF" > "$tmp" || die "cannot read $CONF; left as it is"
+  fi
+  printf '%s=%s\n' "$KEY" "$v" >> "$tmp" || die "cannot write a temporary file; $CONF left as it is"
+  # Staged beside the real file (a symlink's target, so the link survives) and moved into place: a write that
+  # fails partway keeps the old file.
+  target="$CONF"
+  for _ in 1 2 3 4 5 6 7 8; do
+    [ -L "$target" ] || break
+    link="$(readlink "$target")" || die "cannot follow $CONF; left as it is"
+    case "$link" in /*) target="$link" ;; *) target="$(dirname "$target")/$link" ;; esac
+  done
+  [ ! -L "$target" ] || die "$CONF is a symlink loop; left as it is"
+  mkdir -p "$(dirname "$target")" || die "cannot write $CONF"
+  staged="$target.new.$$"
+  { [ ! -f "$target" ] || cp -p "$target" "$staged"; } && cat "$tmp" > "$staged" && mv -f "$staged" "$target" \
+    || die "cannot write $CONF; left as it is"
+  echo "saved $KEY=$v to $CONF"
+}
+
+cmd_show() {
+  local v unit=compactions from="from $CONF"
+  v="$(value unset)"
+  [ "$v" != unset ] || { v="$DEFAULT"; from="default: nothing set in $CONF"; }
+  [ "$v" != 1 ] || unit=compaction
+  case "$v" in
+    off) echo "MASTER handover: compaction limit off ($from); only the end-of-day rule applies." ;;
+    [1-9]|[1-9][0-9]|[1-9][0-9][0-9]) echo "MASTER handover: after $v $unit ($from) or at the end of each working day, whichever comes first." ;;
+    *) echo "MASTER handover: the setting in $CONF could not be read as a number or off, so $DEFAULT compactions is used. Fix it with: handover-config set <N>|off" ;;
+  esac
+}
+
+cmd="${1:-}"; shift || true
+case "$cmd" in
+  set) cmd_set "$@" ;;
+  show) cmd_show ;;
+  get) value ;;
+  *) usage ;;
+esac
