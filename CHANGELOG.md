@@ -27,6 +27,9 @@ session refs shown nowhere on screen, two of which had already exited.
 - master: the handover records every refused close with its reason, so a cause that repeats is noticed after
   two, not six.
 
+Not proved on a real window: `reveal` (Terminal and iTerm AppleScript; Ghostty only brings the app forward) and
+`mark-old`'s retitle. Both pass the fake-process tests. The git-watcher fix was proved on live sessions.
+
 ## 0.3.2 — 2026-12-07
 
 The MASTER handover limit is now the owner's setting, not a fixed 2. Found when an owner's own rule said 4
