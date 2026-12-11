@@ -41,6 +41,15 @@
 #       <dir> is a clean checkout of the same repo on <b> whose head equals <b> on the remote (git ls-remote).
 #       If the remote branch was deleted on merge, --merged-pr <N> must show that PR MERGED from <b> at exactly
 #       the local head. SIGTERM only, then closes by tty, and prints how to resume it (claude --resume <id>).
+#   launch-session mark-old <pid> --expect-name <n>
+#       In a restart, retitles the superseded copy's window "OLD – safe to close: <n>" (the title escape, written
+#       to its tty). Refuses (exit 3) unless it is an idle claude session named <n>, started by this launcher,
+#       not the caller's own, with a newer live session of the same name. Signals nothing. Exit 6: not titled.
+#   launch-session reveal <pid>
+#       Brings a claude session's window to the front by its tty (Terminal, iTerm; Ghostty: the app only).
+#
+# Claude Code's own git watcher (a /bin/sh wrapper around `git ... fsmonitor--daemon run`, in its exact shape
+# only) is not a background shell: close, close-finished and children all leave it out.
 #
 # There is no colour flag in the claude CLI, so the person types /color in the new window.
 # The first launch in each terminal app triggers a macOS Automation prompt ("allow to control
@@ -112,6 +121,30 @@ ancestor_comms() { # comm of each ancestor of <pid> (from the probes)
   done
 }
 is_shell() { case "$(basename -- "${1#-}")" in zsh|bash|sh|fish|dash|ksh|tcsh|csh) return 0 ;; *) return 1 ;; esac; }
+
+# Claude Code's own git watcher (2026-12-11, found when every restart and finished-worker close refused: Claude
+# Code keeps one per worktree it has used, and they were counted as background jobs). Its exact shape, and
+# nothing else: a /bin/sh running this stdin-watcher wrapper, whose payload is `git ... fsmonitor--daemon run`,
+# with only these children, none of which has children of its own: at most one git (the payload) and at most
+# one stopper subshell (a copy of the wrapper). Any other shell, payload or child means it is not the watcher.
+CC_WATCH_WRAP='/bin/sh -c exec 3<&0; "$@" & watcher=$!; (read -r _ <&3; kill 0) & stopper=$!; wait $watcher; kill $stopper sh '
+is_cc_git_watcher() { # is_cc_git_watcher <pid>
+  local pid="$1" args payload k kc ka n_git=0 n_stop=0
+  [[ "$(p_get "$pid" comm)" == /bin/sh ]] || return 1
+  args="$(p_get "$pid" args)"
+  [[ "$args" == "$CC_WATCH_WRAP"* ]] || return 1
+  payload="${args#"$CC_WATCH_WRAP"}"
+  [[ "$(basename -- "${payload%% *}")" == git && "$payload" == *" fsmonitor--daemon run" ]] || return 1
+  while IFS= read -r k; do
+    [[ -n "$k" ]] || continue
+    [[ -z "$(p_child_pids "$k")" ]] || return 1
+    kc="$(p_get "$k" comm)"; ka="$(p_get "$k" args)"
+    if [[ "$(basename -- "$kc")" == git && "$(basename -- "${ka%% *}")" == git && "${ka#* }" == "${payload#* }" ]]; then n_git=$((n_git + 1))
+    elif [[ "$kc" == /bin/sh && "$ka" == "$args" ]]; then n_stop=$((n_stop + 1))
+    else return 1; fi
+  done < <(p_child_pids "$pid")
+  [[ $n_git -le 1 && $n_stop -le 1 ]]
+}
 real_dir() { (cd "$1" 2>/dev/null && pwd -P); }
 
 json_str() { # json_str <file> <key>: a flat string field
@@ -252,8 +285,8 @@ $anc
 $1
 "*) refuse "pid $1 is this caller's own session" ;; esac
 }
-check_target() { # check_target <pid> <name> <real dir>...: an idle claude session named <name>, in one of the dirs (or
-  # below), on a terminal. Sets SJ (its session record) and TTY.
+check_target() { # check_target <pid> <name> [<real dir>...]: an idle claude session named <name>, in one of the dirs
+  # (or below; no dirs: anywhere), on a terminal. Sets SJ (its session record) and TTY.
   local pid="$1" name="$2"; shift 2
   p_alive "$pid" || refuse "pid $pid is not running"
   [[ "$(basename -- "$(p_get "$pid" comm)")" == claude ]] || refuse "pid $pid is not a claude process ($(p_get "$pid" comm))"
@@ -263,8 +296,10 @@ check_target() { # check_target <pid> <name> <real dir>...: an idle claude sessi
   [[ "$(json_str "$SJ" status)" == idle ]] || refuse "pid $pid is not idle (status '$(json_str "$SJ" status)')"
   local have d ok=""
   have="$(p_get "$pid" cwd)"; [[ -n "$have" ]] && have="$(real_dir "$have" || echo "$have")"
-  for d in "$@"; do [[ -n "$have" && ( "$have" == "$d" || "$have" == "$d"/* ) ]] && ok=1; done
-  [[ -n "$ok" ]] || refuse "pid $pid runs in '$have', not in $*"
+  if [[ $# -gt 0 ]]; then
+    for d in "$@"; do [[ -n "$have" && ( "$have" == "$d" || "$have" == "$d"/* ) ]] && ok=1; done
+    [[ -n "$ok" ]] || refuse "pid $pid runs in '$have', not in $*"
+  fi
   TTY="$(p_get "$pid" tty)"
   [[ -n "$TTY" && "$TTY" != "??" ]] || refuse "pid $pid has no terminal"
 }
@@ -283,10 +318,12 @@ launch_evidence() { # launch_evidence <pid> <name> <any|ledger-only>: sets EVIDE
   [[ -n "$EVIDENCE" || "$3" == any ]] || refuse "pid $pid has no line in the launch ledger ($LEDGER), so it can't be shown that MASTER launched it"
   [[ -n "$EVIDENCE" ]] || refuse "pid $pid was not started by launch-session (no ledger entry, no launcher command line)"
 }
-check_no_wakes() { # check_no_wakes <pid>: no background shell, nothing pending in its transcript. Uses SJ; sets SID.
+check_no_wakes() { # check_no_wakes <pid>: no background shell (Claude Code's own git watcher aside), nothing pending
+  # in its transcript. Uses SJ; sets SID.
   local pid="$1" child shells="" transcript reason
   while IFS= read -r child; do
-    [[ -n "$child" ]] && is_shell "$(p_get "$child" comm)" && shells="$shells $(basename -- "$(p_get "$child" comm)")($child)"
+    [[ -n "$child" ]] && is_shell "$(p_get "$child" comm)" && ! is_cc_git_watcher "$child" \
+      && shells="$shells $(basename -- "$(p_get "$child" comm)")($child)"
   done < <(p_child_pids "$pid")
   [[ -z "$shells" ]] || refuse "pid $pid still has a background shell running (${shells# }); it must stop its own background tasks first"
   SID="$(json_str "$SJ" sessionId)"
@@ -355,6 +392,104 @@ cmd_close() {
   echo "  window: $win"
   if p_alive "$keep"; then echo "  kept: new '$name' pid $keep is still running"
   else echo "  WARNING: the new '$name' pid $keep is no longer running; tell the owner now" >&2; exit 5; fi
+}
+
+# --- finding a window: retitle it (mark-old) or bring it forward (reveal) --------------------------------------
+set_title() { # set_title <tty> <title>: prints what happened. The same title escape the runner uses to name every
+  # window, written to the session's tty, so it works in every supported terminal. No AppleScript: (2026-12-11)
+  # setting a Terminal tab's custom title by AppleScript was followed by Terminal no longer answering AppleScript.
+  local tty="$1" title="$2"
+  [[ "$tty" =~ ^ttys?[0-9]+$ ]] || { echo "not titled: '$tty' is not a terminal device"; return 0; }
+  if [[ -n "$FAKE" ]]; then printf 'title %s %s\n' "$tty" "$title" >> "$FAKE/actions.log"
+  else { printf '\033]0;%s\007' "$title" > "/dev/$tty"; } 2>/dev/null || { echo "not titled: could not write to /dev/$tty"; return 0; }; fi
+  echo "titled"
+}
+reveal_window() { # reveal_window <app> <tty> <name>: prints what happened
+  local app="$1" tty="$2"
+  case "$app" in
+    Terminal)
+      echo "Terminal: $(osa "tell application \"Terminal\"
+  repeat with w in windows
+    repeat with t in tabs of w
+      if tty of t is \"/dev/$tty\" then
+        set miniaturized of w to false
+        set selected of t to true
+        set index of w to 1
+        activate
+        return \"revealed\"
+      end if
+    end repeat
+  end repeat
+  return \"no window on that tty\"
+end tell")" ;;
+    iTerm)
+      echo "iTerm: $(osa "tell application \"iTerm\"
+  repeat with w in windows
+    repeat with t in tabs of w
+      repeat with s in sessions of t
+        if tty of s is \"/dev/$tty\" then
+          select w
+          tell t to select
+          tell s to select
+          activate
+          return \"revealed\"
+        end if
+      end repeat
+    end repeat
+  end repeat
+  return \"no window on that tty\"
+end tell")" ;;
+    Ghostty) echo "Ghostty: $(osa "tell application \"Ghostty\"
+  activate
+  return \"brought forward\"
+end tell") (its scripting can't pick a window by tty, so look for the one titled '$3')" ;;
+    *) echo "not revealed: terminal app not recognised" ;;
+  esac
+}
+
+# mark-old: in a restart, retitle the superseded copy's tab "OLD – safe to close: <name>" so the owner can tell the
+# two same-named windows apart if the close is refused. Same identity checks as close; signals nothing.
+cmd_mark_old() {
+  local pid="${1:-}"; shift || true
+  local name=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in --expect-name) [[ $# -ge 2 ]] || refuse "--expect-name needs a value"; name="$2"; shift 2 ;; *) refuse "unknown option $1" ;; esac
+  done
+  [[ "$pid" =~ ^[0-9]+$ && "$pid" -gt 1 ]] || refuse "mark-old needs the old session's pid first"
+  [[ "$name" =~ ^[A-Za-z0-9._-]+$ ]] || refuse "mark-old needs --expect-name <name>"
+  guard_not_caller "$pid"
+  check_target "$pid" "$name"
+  launch_evidence "$pid" "$name" any
+  local s_old f op newer=""
+  s_old="$(json_num "$SJ" startedAt)"
+  [[ -n "$s_old" ]] || refuse "the session record has no startedAt, so a newer copy can't be shown"
+  for f in "$SESSIONS_DIR"/*.json; do
+    [[ -f "$f" && "$f" != "$SJ" && "$(json_str "$f" name)" == "$name" ]] || continue
+    op="$(json_num "$f" pid)"; [[ -n "$op" ]] || op="$(basename "$f" .json)"
+    [[ "$op" != "$pid" && "$(json_num "$f" startedAt)" -gt "$s_old" ]] 2>/dev/null && p_alive "$op" \
+      && [[ "$(basename -- "$(p_get "$op" comm)")" == claude && "$(p_get "$op" tty)" != "$TTY" ]] && newer="$op"
+  done
+  [[ -n "$newer" ]] || refuse "no newer live session named '$name', so pid $pid is not a superseded copy"
+  local title="OLD – safe to close: $name" res
+  res="$(set_title "$TTY" "$title")"
+  case "$res" in
+    titled) echo "MARKED: old '$name' pid $pid on $TTY: its tab now reads \"$title\" (newer copy: pid $newer)" ;;
+    *) echo "NOT MARKED: old '$name' pid $pid on $TTY: $res" >&2; exit 6 ;;
+  esac
+}
+
+# reveal <pid>: bring a claude session's window to the front by its tty, so the owner can close it with one click.
+cmd_reveal() {
+  local pid="${1:-}" tty res
+  [[ "$pid" =~ ^[0-9]+$ && "$pid" -gt 1 ]] || die "reveal needs a session's pid"
+  p_alive "$pid" || die "reveal: pid $pid is not running"
+  [[ "$(basename -- "$(p_get "$pid" comm)")" == claude ]] || die "reveal: pid $pid is not a claude process"
+  tty="$(p_get "$pid" tty)"; [[ -n "$tty" && "$tty" != "??" ]] || die "reveal: pid $pid has no terminal"
+  local name=""; [[ -f "$SESSIONS_DIR/$pid.json" ]] && name="$(json_str "$SESSIONS_DIR/$pid.json" name)"
+  terminal_app "$pid"
+  res="$(reveal_window "$APP" "$tty" "${name:-its session name}")"
+  echo "$res"
+  case "$res" in *": revealed"|*": brought forward "*) return 0 ;; *) return 1 ;; esac
 }
 
 # close-finished: a FINISHED worker (SKILL.md Safety rule 6b). MASTER has already confirmed what a script can't see:
@@ -471,7 +606,10 @@ $anc
 $k
 "*) continue ;; esac
     c="$(p_get "$k" comm)"
-    if is_shell "$c"; then
+    if is_cc_git_watcher "$k"; then
+      others=$((others + 1))
+      echo "  other pid=$k  Claude Code git watcher (git fsmonitor--daemon, up=$(p_get "$k" etime); Claude Code's own; leave it)"
+    elif is_shell "$c"; then
       shells=$((shells + 1))
       echo "  SHELL pid=$k up=$(p_get "$k" etime)  $(p_get "$k" args | cut -c1-120)"
       while IFS= read -r a; do [[ -n "$a" ]] && echo "    runs: $(basename -- "$(p_get "$a" comm)") pid=$a up=$(p_get "$a" etime)"; done < <(p_child_pids "$k")
@@ -536,8 +674,10 @@ case "$cmd" in
     rc=0; check_wakes "$note" "$report" || rc=$?; exit $rc ;;
   close) cmd_close "$@"; exit 0 ;;
   close-finished) cmd_close_finished "$@"; exit 0 ;;
+  mark-old) cmd_mark_old "$@"; exit 0 ;;
+  reveal) rc=0; cmd_reveal "$@" || rc=$?; exit $rc ;;
   run|restart) ;;
-  *) sed -n '2,47p' "$0"; exit 2 ;;
+  *) sed -n '2,56p' "$0"; exit 2 ;;
 esac
 
 repo= model= effort= name= brief= term= master= header= note=

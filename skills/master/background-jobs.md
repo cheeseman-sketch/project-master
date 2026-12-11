@@ -13,7 +13,8 @@ restart, look at what is actually running.
    its live children:
    - `SHELL pid=… up=…  <command>` is a background task, a Monitor or a wait loop, with what it runs now
      (`runs: sleep …`). The shell running the check itself is left out.
-   - `other pid=…` is usually an MCP server or a helper. Leave those alone.
+   - `other pid=…` is usually an MCP server or a helper, and `other … Claude Code git watcher` is Claude
+     Code's own `git fsmonitor--daemon` (one per worktree it used). Leave those alone.
    It exits 1 if any shell is running. The command text is cut to 120 characters. Never copy one that holds a
    secret into the handover.
 2. **Your tool-level jobs:** the background tasks and Monitors you started, CronList, and any self-paced
