@@ -61,8 +61,14 @@ It prints the proof it used and the resume command.
 
 - **Closed (exit 0):** one line per window: "closed <name> (pid <pid>, <tty>); resume with
   `claude --resume <id>`". Record it in the handover block.
-- **Refused (exit 3) or still running (exit 4):** "safe to close: <name>" with the reason in a few words. Don't
-  retry with different arguments to get past a refusal, except to add a fact it asked for (`--merged-pr`); a
-  refusal is information.
+- **Refused (exit 3) or still running (exit 4):** "safe to close: the window titled '<name>', started <start
+  time>", with the reason in a few words. Run `launch-session reveal <pid>` to bring it to the front. Don't retry
+  with different arguments to get past a refusal, except to add a fact it asked for (`--merged-pr`). A refusal
+  is information: record its reason for the handover (SKILL.md § HANDOVER).
+
+Build every "closed" and "safe to close" list from `launch-session who <name>` at the time you send it, never
+from ListAgents (it keeps sessions that have exited) or the handover. Name windows by title and start time,
+never by a session ref like `[b8d1a2]`: the owner sees refs nowhere. (2026-12-11, found when an owner was told
+to close windows that had already gone, by refs they could not find.)
 
 Never close a session MASTER didn't launch, one that is busy, or one the owner is still using.

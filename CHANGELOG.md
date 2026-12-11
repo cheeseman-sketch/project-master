@@ -2,6 +2,31 @@
 
 All notable changes to this plugin are recorded here. Versions follow `version` in `.claude-plugin/plugin.json`.
 
+## 0.3.3 — 2026-12-11
+
+MASTER can close windows again, and the owner can find the ones it can't close. Found when every worker restart
+and every finished-worker close refused, six times in a row, and the owner was then asked to close windows by
+session refs shown nowhere on screen, two of which had already exited.
+
+- launch-session: `close`, `close-finished` and `children` no longer count Claude Code's own git watcher as a
+  background job. Claude Code keeps one `/bin/sh` wrapper around `git ... fsmonitor--daemon run` per worktree a
+  session has used, so every close refused. The check is narrow and fails closed. The shell must be `/bin/sh`
+  running that exact stdin-watcher wrapper, its payload must be git ending in `fsmonitor--daemon run`, and its
+  only children may be that git and one stopper subshell, neither with children of its own. Any other shell,
+  payload or child still refuses. `children` lists the watcher as "other: Claude Code git watcher".
+- launch-session: new `mark-old <pid> --expect-name <n>`. In a restart it retitles the old copy's window "OLD –
+  safe to close: <n>", using the same title escape the launcher uses, written to that tty, with no
+  AppleScript. It makes the same identity checks as `close` (started by the launcher, name, idle, not the
+  caller) and also needs a newer live session with the same name. It signals nothing.
+- launch-session: new `reveal <pid>` brings a claude session's window to the front by its tty: Terminal and
+  iTerm by AppleScript, while for Ghostty it brings the app forward only.
+- master: every "closed" or "safe to close" list is built from `launch-session who` (live processes), never
+  from ListAgents (which keeps sessions that have exited) or the handover. Windows are named to the owner by
+  title and start time, never by session ref. Restart step 4 runs `mark-old` as soon as the old copy reports
+  its PAUSE done, before the close.
+- master: the handover records every refused close with its reason, so a cause that repeats is noticed after
+  two, not six.
+
 ## 0.3.2 — 2026-12-07
 
 The MASTER handover limit is now the owner's setting, not a fixed 2. Found when an owner's own rule said 4

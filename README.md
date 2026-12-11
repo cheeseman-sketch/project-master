@@ -225,10 +225,13 @@ overlap fires them twice. MASTER restarts such a worker in four steps (`skills/m
    <new pid>` checks the pid, name, idle status, folder, that the launcher started it, that it holds no wake,
    and that the new copy is alive and newer. Then it sends SIGTERM and closes that window by its terminal
    device (Terminal and iTerm; Ghostty closes its own). On any doubt it refuses, and MASTER tells you "safe to
-   close" instead.
+   close" instead. Before it tries, `launch-session mark-old` retitles the old window "OLD – safe to close:
+   <name>", so you can tell the two same-named windows apart.
 
 `launch-session who <name>` lists every live session with that name, oldest first, so the two copies are told
-apart by pid, never by name.
+apart by pid, never by name. MASTER names windows to you by title and start time, never by a session ref you
+can't see, and `launch-session reveal <pid>` brings a window to the front. Claude Code's own git watcher
+(`git fsmonitor--daemon`, which Claude Code keeps running beside a session) is not counted as a background job.
 
 ## Closing a finished worker
 
@@ -273,8 +276,9 @@ skills/master/restart-worker.md   the worker-restart procedure (pause, relaunch,
 skills/master/close-finished.md   closing a finished worker's window (MASTER's checks, then the script's)
 skills/master/background-jobs.md  the live check of a session's own background jobs (handover, PAUSE)
 skills/master/bin/launch-session  opens a worker session in a new terminal window (macOS); restart, who,
-                                  check-wakes and close for a worker restart; close-finished for a
-                                  finished worker; children for a handover
+                                  check-wakes, mark-old and close for a worker restart;
+                                  close-finished for a finished worker; reveal to find a window;
+                                  children for a handover
 skills/master/bin/check-update    once-a-day check for a newer release
 skills/master/bin/read-profile    prints the profile as on origin's default branch, with its hash
 skills/master/bin/handover-config your MASTER handover limit: set, show

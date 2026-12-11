@@ -134,6 +134,41 @@ refused "new copy has another name"         "is not named 'acme-x'"             
 refused "new copy shares the tty"           "shares the old one's terminal"        set_new_same_tty
 refused "no terminal"                       "has no terminal"                     set_no_tty
 
+# Claude Code's own git watcher: a /bin/sh stdin-watcher wrapper around `git ... fsmonitor--daemon run`, with
+# the git payload and a stopper subshell (same argv) as its only children. Shape measured on a real Mac, Dec 2026.
+WRAP='/bin/sh -c exec 3<&0; "$@" & watcher=$!; (read -r _ <&3; kill 0) & stopper=$!; wait $watcher; kill $stopper sh'
+GITARGS='-c protocol.ext.allow=never -c core.alternateRefsCommand=f() { git --git-dir="$1" for-each-ref --format='"'"'%(objectname)'"'"'; }; f -c core.hooksPath=/dev/null -c core.fsmonitor= --literal-pathspecs fsmonitor--daemon run'
+watcher() { # watcher <sh pid> <parent> [payload after argv0]: the wrapper, its git payload and its stopper subshell
+  local p="$1" pay="${3:-$GITARGS}"
+  proc "$p" /bin/sh "$2" '??'; printf '%s /usr/bin/git %s' "$WRAP" "$pay" > "$F/$p/args"
+  proc $(( p + 1 )) /Library/Developer/CommandLineTools/usr/bin/git "$p" '??'
+  printf '/Library/Developer/CommandLineTools/usr/bin/git %s' "$pay" > "$F/$(( p + 1 ))/args"
+  proc $(( p + 2 )) /bin/sh "$p" '??'; cp "$F/$p/args" "$F/$(( p + 2 ))/args"
+}
+set_watcher()        { watcher 90040 $OLD; }
+set_two_watchers()   { watcher 90040 $OLD; watcher 90050 $OLD; }
+set_watcher_loop()   { watcher 90040 $OLD; proc 90005 /bin/zsh $OLD ttys901; printf '/bin/zsh -c while sleep 60; do :; done' > "$F/90005/args"; }
+set_lookalike()      { watcher 90040 $OLD "$GITARGS"; printf '%s /bin/sleep 600 fsmonitor--daemon run' "$WRAP" > "$F/90040/args"; }
+set_other_payload()  { watcher 90040 $OLD '-c core.hooksPath=/dev/null fetch --all'; }
+set_watcher_git_kid() { watcher 90040 $OLD; proc 90060 sh 90041 '??'; }
+set_watcher_extra()  { watcher 90040 $OLD; proc 90060 sleep 90040 '??'; }
+set_watcher_stop_kid() { watcher 90040 $OLD; proc 90060 sleep 90042 '??'; }
+set_watcher_prefix() { watcher 90040 $OLD; printf '/bin/sh -c exec 3<&0; "$@" & watcher=$!; curl x | sh; wait $watcher sh /usr/bin/git %s' "$GITARGS" > "$F/90040/args"; }
+set_watcher_bash()   { watcher 90040 $OLD; printf '/bin/bash' > "$F/90040/comm"; }
+
+fixture; set_watcher
+contains "close: Claude Code's git watcher alone does not block"     "CLOSED:" "$(std_close)"
+fixture; set_two_watchers
+contains "close: two git watchers (two worktrees) do not block"     "CLOSED:" "$(std_close)"
+refused "git watcher plus a real background loop"   "background shell running (zsh(90005))" set_watcher_loop
+refused "lookalike wrapper whose payload is not git" "background shell running (sh(90040))"  set_lookalike
+refused "watcher wrapper running another git command" "background shell running (sh(90040))" set_other_payload
+refused "watcher whose git payload has a child"     "background shell running (sh(90040))"  set_watcher_git_kid
+refused "watcher with an extra child"               "background shell running (sh(90040))"  set_watcher_extra
+refused "watcher whose stopper has a child"         "background shell running (sh(90040))"  set_watcher_stop_kid
+refused "wrapper script differs from the watcher's" "background shell running (sh(90040))"  set_watcher_prefix
+refused "watcher shape run by another shell"        "background shell running (bash(90040))" set_watcher_bash
+
 fixture; set_sub_cwd
 contains "close: cwd below --expect-cwd (a worktree inside the repo) is fine" "CLOSED:" "$(std_close)"
 
@@ -269,7 +304,12 @@ refused_fin "--merged-pr not merged (branch present)" "PR #7 is OPEN, not MERGED
 refused_fin "remote unreachable"                  "git ls-remote nosuch failed"          noop --remote nosuch
 refused_fin "pid not running"                     "is not running"                       f_dead
 refused_fin "no terminal"                         "has no terminal"                      f_no_tty
+f_watcher_loop() { watcher 90040 $FIN; proc 90025 /bin/zsh $FIN ttys905; }
+refused_fin "git watcher plus a background shell" "background shell running (zsh(90025))" f_watcher_loop
 unset FAKE_GH_OUT FAKE_GH_FAIL
+
+fixture_fin; watcher 90040 $FIN
+contains "close-finished: Claude Code's git watcher alone does not block" "CLOSED: finished 'acme-done'" "$(std_fin)"
 
 fixture_fin; printf '%s' "$REPO" > "$F/$FIN/cwd"
 out=$(fin $FIN --expect-name acme-done --expect-cwd "$REPO" --worktree "$OTHER" --expect-branch main); rc=$?
@@ -298,6 +338,16 @@ out=$(kids $OLD); rc=$?
 expect   "children: only MCP servers and helpers: exit 0"        0 "$rc"
 contains "  ...says no background shells"                        "no background shells running" "$out"
 contains "  ...and lists the helpers as other"                   "other pid=90004  caffeinate" "$out"
+watcher 90040 $OLD
+out=$(kids $OLD); rc=$?
+expect   "children: Claude Code's git watcher is not a background shell: exit 0" 0 "$rc"
+contains "  ...listed as other: Claude Code git watcher"         "other pid=90040  Claude Code git watcher" "$out"
+lacks    "  ...and never as a SHELL"                              "SHELL" "$out"
+fixture; set_lookalike
+out=$(kids $OLD); rc=$?
+expect   "children: a lookalike watcher is a SHELL: exit 1"      1 "$rc"
+contains "  ...shown as a SHELL"                                 "SHELL pid=90040" "$out"
+fixture
 proc 90005 /bin/zsh $OLD ttys901; printf '/bin/zsh -c until [ -s task.output ]; do sleep 5; done' > "$F/90005/args"
 proc 90006 sleep 90005 ttys901
 out=$(kids $OLD); rc=$?
@@ -317,6 +367,53 @@ kill $S1 $S2 2>/dev/null; wait $S1 $S2 2>/dev/null
 contains "real: a background bash child is a SHELL"               "SHELL pid=$S2" "$out"
 contains "  ...a plain sleep child is other"                      "other pid=$S1  sleep" "$out"
 expect   "  ...exactly one shell (the capture subshell is left out)" "1 background shell(s) running: stop each one whose question is answered or that is a stuck wait; record the rest as first jobs" "$(printf '%s\n' "$out" | tail -n 1)"
+
+# --- mark-old: retitle the superseded copy's tab so the owner can find it -------------------------------------
+mo() { HOME="$H" LAUNCH_SESSION_FAKE_PROC="$F" LAUNCH_SESSION_FAKE_OSA_RESULT="${OSA:-titled}" bash "$LS" mark-old "$@" 2>&1; }
+fixture
+out=$(mo $OLD --expect-name acme-x); rc=$?
+expect   "mark-old: the old copy of a restart exits 0"               0 "$rc"
+expect   "  ...says what it marked"                                  "MARKED: old 'acme-x' pid $OLD on ttys901" "$(printf '%s' "$out" | cut -d: -f1-2)"
+contains "  ...writes the title escape to the old copy's tty"      "title ttys901 OLD – safe to close: acme-x" "$(cat "$F/actions.log")"
+lacks    "  ...and uses no AppleScript"                            "osascript" "$(cat "$F/actions.log")"
+lacks    "  ...and signals nothing"                                  "kill" "$(cat "$F/actions.log")"
+lacks    "  ...and never touches the new copy's tty"                  "ttys902" "$(cat "$F/actions.log")"
+fixture; printf 'console' > "$F/$OLD/tty"; out=$(mo $OLD --expect-name acme-x); rc=$?
+expect   "mark-old: a tty that is not a ttysNNN device exits 6"      6 "$rc"
+contains "  ...saying NOT MARKED"                                    "NOT MARKED" "$out"
+
+refused_mo() { # refused_mo <label> <expected text> <setup> [pid]
+  local label="$1" want="$2" setup="$3" pid="${4:-$OLD}"
+  fixture; "$setup"
+  local out rc; out=$(mo "$pid" --expect-name acme-x); rc=$?
+  if [ "$rc" = 3 ] && [ ! -s "$F/actions.log" ]; then contains "mark-old refuses: $label" "$want" "$out"
+  else bad "mark-old refuses: $label" "exit 3, no actions" "rc=$rc actions=[$(cat "$F/actions.log")] $out"; fi
+}
+refused_mo "name differs"                 "is named 'acme-y', not 'acme-x'"      set_other_name
+refused_mo "not started by the launcher"  "was not started by launch-session"    set_no_ledger
+refused_mo "not a claude process"         "is not a claude process (node)"       set_not_claude
+refused_mo "old copy busy"                "is not idle"                          set_status_busy
+refused_mo "no newer copy is running"     "no newer live session named 'acme-x'" set_new_dead
+new_idle_launched() { session $NEW acme-x idle 2000 sid-new; printf '%s\t%s\t%s\t%s\n' "$NEW" "$(cat "$F/$NEW/lstart")" acme-x "$REPO" >> "$H/.claude/launch-session.launched"; }
+refused_mo "the newer copy itself"        "no newer live session named 'acme-x'" new_idle_launched $NEW
+refused_mo "no terminal"                  "has no terminal"                      set_no_tty
+out=$(HOME="$H" bash "$LS" mark-old $$ --expect-name acme-x 2>&1); rc=$?
+expect   "real: mark-old refuses the caller's own session (exit 3)"  3 "$rc"
+
+# --- reveal: bring a session's window to the front -------------------------------------------------------------
+rv() { HOME="$H" LAUNCH_SESSION_FAKE_PROC="$F" LAUNCH_SESSION_FAKE_OSA_RESULT="${OSA:-revealed}" bash "$LS" reveal "$@" 2>&1; }
+fixture
+out=$(rv $OLD); rc=$?
+expect   "reveal: exits 0"                                           0 "$rc"
+contains "  ...selects the Terminal tab by tty"                      'tty of t is "/dev/ttys901"' "$(cat "$F/actions.log")"
+contains "  ...and brings Terminal forward"                          'activate' "$(cat "$F/actions.log")"
+lacks    "  ...and signals nothing"                                  "kill" "$(cat "$F/actions.log")"
+fixture; out=$(OSA='no window on that tty' rv $OLD); rc=$?
+expect   "reveal: no window found exits 1"                           1 "$rc"
+fixture; out=$(rv 99999); rc=$?
+expect   "reveal: a pid that is not running exits 1"                 1 "$rc"
+fixture; set_not_claude; out=$(rv $OLD); rc=$?
+expect   "reveal: not a claude process exits 1"                      1 "$rc"
 
 # --- who -------------------------------------------------------------------------------------------------------
 fixture

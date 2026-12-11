@@ -57,14 +57,26 @@ fires nowhere until it is fixed.
 ## 4. Close the old copy (Safety rule 6a)
 
 Close it only when both hold:
-- **(a)** the new copy is confirmed started: it is listed by `ListAgents` and its REPORT 1 arrived with wakes
-  that MATCH;
+- **(a)** the new copy is confirmed started: `launch-session who <name>` lists it as a live process (ListAgents
+  is not enough: it keeps sessions that have exited) and its REPORT 1 arrived with wakes that MATCH;
 - **(b)** the old copy reported its PAUSE done, with wakes cancelled and its worktree clean and pushed (or its
   branch merged).
 
 Two sessions share the name during the overlap, so pick by pid, never by name. `launch-session who <name>`
-lists both oldest first, with pid, status, tty and cwd. The old copy is the earlier one, and its pid is also in
-its socket path (`/tmp/cc-socks/<pid>.sock`) in the `ListAgents` row. Then:
+lists both oldest first, with pid, start time, status, tty and cwd. The old copy is the earlier one.
+
+As soon as the old copy reports its PAUSE done, and before trying the close, mark its window:
+
+```bash
+launch-session mark-old <old pid> --expect-name <name>
+```
+
+Both windows carry the same title until then, so the owner can't tell them apart. `mark-old` makes the
+old one read "OLD – safe to close: <name>". It uses the same title escape the launcher used to name the window,
+written to the old copy's tty, and no AppleScript. It refuses (exit 3) unless the pid is a claude process the
+launcher started, is idle, carries that name and is not MASTER's own, and a newer live session has the same
+name. It signals nothing. (2026-12-11, found when an owner had two identically titled windows and only refs
+shown nowhere on screen to choose between them.) Then:
 
 ```bash
 launch-session close <old pid> --expect-name <name> --expect-cwd <abs repo root> --keep-pid <new pid>
@@ -80,17 +92,22 @@ It refuses, and touches nothing, unless all of these hold:
 
 The script cannot see the worktree, so condition (b)'s "clean and pushed" is MASTER's own check (`git -C
 <worktree> status`, `git ls-remote`). An MCP server that the worker's config starts through a shell
-(`sh -c ...`) looks like a background shell, so close refuses; that is the safe direction.
+(`sh -c ...`) looks like a background shell, so close refuses; that is the safe direction. The one shell it
+ignores is Claude Code's own git watcher (a `/bin/sh` stdin-watcher wrapper around `git ... fsmonitor--daemon
+run`, one per worktree the session used), and only in its exact shape; `launch-session children` lists it as
+"other". (2026-12-11, found when that watcher made every close refuse.)
 
 Then it sends SIGTERM, never SIGKILL, waits for the exit and closes the window by its tty. That is Terminal
 or iTerm by AppleScript; Ghostty closes its own window when the command exits. A window that still runs
 anything but a shell is left open. Last, it confirms the new pid is still running.
 
-- **Refused (exit 3) or still running (exit 4):** fall back to the old way. Tell the owner "safe to close:
-  <name>, the older window (pid <old pid>, <tty>)" and leave it to them.
+- **Refused (exit 3) or still running (exit 4):** fall back to the old way. Tell the owner "safe to close: the
+  window titled 'OLD – safe to close: <name>', started <start time from `who`>". Run `launch-session reveal
+  <old pid>` to bring it to the front, so closing it is one click. Record the REFUSED reason for the handover
+  (SKILL.md § HANDOVER).
 - **Exit 5 (the new copy is gone):** tell the owner at once.
 - **Closed:** tell the owner one line: "restarted <name>: new pid <new>, <n> wakes re-armed; closed the old
-  window (pid <old>, <tty>)".
+  window (started <start time>)".
 
 Never close a session MASTER did not launch. Outside a restart's step 4, the only other close is a finished
 worker's, under Safety rule 6(b) (`close-finished.md`).
