@@ -397,6 +397,11 @@ refused_mo "no newer copy is running"     "no newer live session named 'acme-x'"
 new_idle_launched() { session $NEW acme-x idle 2000 sid-new; printf '%s\t%s\t%s\t%s\n' "$NEW" "$(cat "$F/$NEW/lstart")" acme-x "$REPO" >> "$H/.claude/launch-session.launched"; }
 refused_mo "the newer copy itself"        "no newer live session named 'acme-x'" new_idle_launched $NEW
 refused_mo "no terminal"                  "has no terminal"                      set_no_tty
+new_not_claude()   { printf 'node' > "$F/$NEW/comm"; }
+refused_mo "newer record's pid reused by a non-claude" "no newer live session named 'acme-x'" new_not_claude
+refused_mo "newer copy on the same tty"   "no newer live session named 'acme-x'" set_new_same_tty
+fixture; out=$(mo $OLD --expect-name); rc=$?
+expect   "mark-old: --expect-name with no value refuses (exit 3)"    3 "$rc"
 out=$(HOME="$H" bash "$LS" mark-old $$ --expect-name acme-x 2>&1); rc=$?
 expect   "real: mark-old refuses the caller's own session (exit 3)"  3 "$rc"
 
@@ -410,6 +415,10 @@ contains "  ...and brings Terminal forward"                          'activate' 
 lacks    "  ...and signals nothing"                                  "kill" "$(cat "$F/actions.log")"
 fixture; out=$(OSA='no window on that tty' rv $OLD); rc=$?
 expect   "reveal: no window found exits 1"                           1 "$rc"
+fixture; printf 'ghostty' > "$F/89998/comm"; out=$(OSA='execution error: Not authorised (-1743)' rv $OLD); rc=$?
+expect   "reveal: Ghostty with osascript failing exits 1"            1 "$rc"
+fixture; printf 'ghostty' > "$F/89998/comm"; out=$(OSA='brought forward' rv $OLD); rc=$?
+expect   "reveal: Ghostty brought forward exits 0"                   0 "$rc"
 fixture; out=$(rv 99999); rc=$?
 expect   "reveal: a pid that is not running exits 1"                 1 "$rc"
 fixture; set_not_claude; out=$(rv $OLD); rc=$?
